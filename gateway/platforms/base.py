@@ -10,7 +10,9 @@ import math
 import os
 import random
 import re
+import shutil
 import socket as _socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -91,6 +93,8 @@ def transcode_to_ogg_opus(path: str, *, bitrate: str = "32k", timeout: int = 60,
         os.unlink(work_path)
     return None
 _POST_DELIVERY_CALLBACK_TIMEOUT_SECONDS = 30.0
+# ``_release_turn_marker`` called without the final reply's outcome (its delivery raised or was cancelled).
+_NO_OUTCOME = object()
 # History dedup is best-effort: stay well below the Discord heartbeat watchdog and fail open.
 _HISTORY_MEDIA_LOOKUP_TIMEOUT_SECONDS = 5.0
 # Timed-out reads can't be cancelled mid-SQLite: cap the isolated threads so wedged lookups
@@ -555,7 +559,9 @@ def _cache_dir_accessors(kind: str, constant_name: str, new_subpath: str, old_na
         return d
 
     def cleanup(max_age_hours: int = MEDIA_CACHE_MAX_AGE_HOURS) -> int:
-        return unlink_files_older_than(get_dir(), "*", max_age_hours * 3600)
+        cache_dir = get_dir()
+        return (unlink_files_older_than(cache_dir, "*", max_age_hours * 3600)
+                + _remove_stale_snapshot_dirs(cache_dir, max_age_hours))
     get_dir.__name__ = get_dir.__qualname__ = f"get_{kind}_cache_dir"
     cleanup.__name__ = cleanup.__qualname__ = f"cleanup_{kind}_cache"
     return get_dir, cleanup
@@ -672,6 +678,25 @@ async def cache_image_from_url(url: str, ext: str = ".jpg", retries: int = 2) ->
     return await _cache_media_from_url(
         url, ext, retries, media_type="image", accept="image/*,*/*;q=0.8",
         cache_fn=cache_image_from_bytes, log_label="Media")
+
+
+# The private directory one send of an owner message's attachment copies its file into (snapshot_attachment).
+_SNAPSHOT_DIR_PREFIX = "hermes-attachment-"
+
+
+def _remove_stale_snapshot_dirs(cache_dir: Path, max_age_hours: int) -> int:
+    """Delete the attachment snapshot directories (``snapshot_attachment``) in *cache_dir* older than
+    *max_age_hours*: one its send could not remove, or one a process killed mid-send left. No other
+    directory is touched. Returns the count removed."""
+    cutoff = time.time() - (max_age_hours * 3600)
+    removed = 0
+    with contextlib.suppress(OSError):  # never raises, like unlink_files_older_than
+        for f in cache_dir.iterdir():
+            with contextlib.suppress(OSError):  # rmtree refuses a symlink
+                if f.name.startswith(_SNAPSHOT_DIR_PREFIX) and f.is_dir() and f.stat().st_mtime < cutoff:
+                    shutil.rmtree(f)
+                    removed += 1
+    return removed
 
 
 # Audio cache utilities (same pattern as images; feeds the STT tool).
@@ -901,13 +926,13 @@ def _path_under_denied_prefix(resolved: Path) -> bool:
     return False
 
 
-def _file_is_recently_produced(resolved: Path, window_seconds: float) -> bool:
-    """True if mtime is within ``window_seconds`` — a session-scoped trust signal: agents
-    produce artifacts seconds before sending; pre-existing host files are days/months old."""
+def _file_is_recently_produced(resolved: Path, window_seconds: float, mtime: Optional[float] = None) -> bool:
+    """True if mtime (*mtime*, else the path's) is within ``window_seconds`` — a session-scoped trust signal:
+    agents produce artifacts seconds before sending; pre-existing host files are days/months old."""
     if window_seconds <= 0:
         return False
     try:
-        return (time.time() - resolved.stat().st_mtime) <= window_seconds
+        return (time.time() - (resolved.stat().st_mtime if mtime is None else mtime)) <= window_seconds
     except OSError:
         return False
 
@@ -1071,21 +1096,25 @@ def validate_media_delivery_path(path: str, session_key: str = "") -> Optional[s
         resolved = _resolve_path(expanded, strict=True)
     if resolved is None or not resolved.is_file():
         return None
+    return str(resolved) if _delivery_policy_allows(resolved) else None
+
+
+def _delivery_policy_allows(resolved: Path, mtime: Optional[float] = None) -> bool:
+    """The media delivery policy's decision on the regular file at *resolved* (symlinks resolved). *mtime*, an
+    open file's own (``snapshot_attachment``), stands for the path's in the recency trust."""
     # Cache / operator allowlist is trusted unconditionally, regardless of mode.
     for root in _media_delivery_allowed_roots():
         resolved_root = _resolve_path(root, expand=True)
         if resolved_root is not None and _path_is_within(resolved, resolved_root):
-            return str(resolved)
+            return True
     # Non-strict (default): anything not denylisted (/etc, /proc, ~/.ssh, Hermes-root secrets).
     from gateway.media_policy import media_delivery_strict
     if not media_delivery_strict():
-        return None if _path_under_denied_prefix(resolved) else str(resolved)
+        return not _path_under_denied_prefix(resolved)
     # Strict: recency trust for fresh files (pandoc -o /tmp/x.pdf); denylist still applies.
     window = _media_delivery_recency_seconds()
-    if (window > 0 and not _path_under_denied_prefix(resolved)
-            and _file_is_recently_produced(resolved, window)):
-        return str(resolved)
-    return None
+    return (window > 0 and not _path_under_denied_prefix(resolved)
+            and _file_is_recently_produced(resolved, window, mtime))
 
 
 # Control chars + Unicode line separators (NEL, LS, PS) that log aggregators treat as breaks: a
@@ -1124,6 +1153,151 @@ def _existing_regular_file(raw: str) -> bool:
         return Path(os.path.expanduser(raw)).is_file()
     except (OSError, RuntimeError, ValueError):
         return False
+
+
+# What ``attachment_verdict`` says of a reply's local attachment; ``missing`` and ``blocked`` are also the
+# states its component is recorded in (gateway/delivery_ledger.py).
+ATTACHMENT_SENDABLE, ATTACHMENT_MISSING, ATTACHMENT_BLOCKED = "sendable", "missing", "blocked"
+
+
+def attachment_verdict(path: str, session_key: str = "", *,
+                       label: str = "MEDIA directive path") -> Tuple[str, Optional[str]]:
+    """The one check of a local attachment of an owner message's reply (a MEDIA: file or a bare local
+    file), against the CURRENT media delivery policy and the file *path* names NOW, symlinks resolved:
+    ``(ATTACHMENT_SENDABLE, the host path to upload)``; ``(ATTACHMENT_MISSING, None)`` when no file is
+    there; ``(ATTACHMENT_BLOCKED, None)`` when the policy refuses the file. The adapter's final, the
+    queued first response and streamed final, and a later start reading a stored answer run it when the
+    reply's components are stored, and ``_deliver_owed_attachments`` runs it again right before every
+    send, so a policy change, a changed file or a swapped symlink in between is caught at the send."""
+    safe_path = _validated_delivery_path(path, session_key, label)
+    if safe_path:
+        return ATTACHMENT_SENDABLE, safe_path
+    return (ATTACHMENT_BLOCKED if _existing_regular_file(str(path)) else ATTACHMENT_MISSING), None
+
+
+@dataclass
+class _AttachmentSnapshot:
+    """The bytes one send of an owed attachment uploads: a copy, in a directory of its own, of the file
+    ``snapshot_attachment`` validated and held open. ``discard`` removes the copy and its directory, never
+    the source; a removal that fails is logged, and the document cache cleanup reclaims the directory once
+    it is stale (``_remove_stale_snapshot_dirs``)."""
+    path: str
+    directory: str
+
+    def discard(self) -> None:
+        try:
+            shutil.rmtree(self.directory)
+        except OSError as exc:
+            logger.warning("Could not remove the attachment snapshot %s: %s; the document cache cleanup "
+                           "reclaims it once it is stale", self.directory, exc)
+
+
+# Read only, never through a symlink, never blocking on a FIFO swapped in: the file, and each directory
+# on its path (``_open_checked_path``).
+_SNAPSHOT_OPEN_FLAGS = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                        | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0))
+_WALK_DIRECTORY_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_CLOEXEC", 0))
+_CAN_WALK_CHECKED_PATH = (os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
+                          and hasattr(os, "O_DIRECTORY"))
+
+
+def _open_checked_path(resolved: str) -> Optional[int]:
+    """A descriptor of what *resolved* (a path ``attachment_verdict`` resolved: absolute, no symlink on it)
+    names, opened from the filesystem root one component at a time, each inside the directory opened
+    before it (``dir_fd``) and never through a symlink (``O_NOFOLLOW``): the path the policy judged and
+    the file opened are one binding, so a directory on it swapped for a symlink fails the open, whenever
+    it is swapped. None when a component is a symlink now, is gone or cannot be opened, and on a platform
+    without ``dir_fd`` / ``O_NOFOLLOW`` / ``O_DIRECTORY`` opens: the attachment is refused there."""
+    path = Path(resolved)
+    if not (_CAN_WALK_CHECKED_PATH and path.is_absolute()) or any(
+            part in ("", ".", "..") for part in path.parts[1:]):
+        return None
+    try:
+        directory = os.open(path.anchor, _WALK_DIRECTORY_FLAGS)
+    except OSError:
+        return None
+    try:
+        for part in path.parts[1:-1]:
+            inner = os.open(part, _WALK_DIRECTORY_FLAGS, dir_fd=directory)
+            os.close(directory)
+            directory = inner
+        return os.open(path.name, _SNAPSHOT_OPEN_FLAGS, dir_fd=directory)
+    except OSError:
+        return None
+    finally:
+        os.close(directory)
+
+
+def snapshot_attachment(path: str, session_key: str = "", *, label: str = "MEDIA directive path"
+                        ) -> Tuple[str, Optional[_AttachmentSnapshot]]:
+    """``attachment_verdict`` bound to the bytes that are sent, for one send of an owner message's attachment
+    (``_deliver_owed_attachments``). The adapters upload by path and open it again themselves, so holding a
+    validated file descriptor alone would not bind them. Here the path the check resolved is opened once,
+    walked one directory at a time and never through a symlink (``_open_checked_path``), so the open file is
+    the one at that path; the policy then decides again on it: a regular file, judged by that path and its
+    own mtime. The open file is then copied into a private snapshot, which is what the adapter uploads, and
+    the path is never opened again: a symlink or another file swapped in under the path or any directory on
+    it before the open is judged as itself, and refused when the policy refuses it.
+    ``(ATTACHMENT_SENDABLE, the snapshot)``, else the verdict and None.
+    Limits: the copy is of the approved file as it is while it is copied (an in-place write to that same file
+    before the copy is sent); a hard link to a protected file, or a file or real directory moved in, under an
+    allowed path passes the path policy. Blocking: run it off the loop."""
+    verdict, safe_path = attachment_verdict(path, session_key, label=label)
+    if safe_path is None:
+        return verdict, None
+    fd = _open_checked_path(safe_path)
+    try:
+        opened = None if fd is None else os.fstat(fd)
+        if opened is None or not (stat.S_ISREG(opened.st_mode)
+                                  and _delivery_policy_allows(Path(safe_path), opened.st_mtime)):
+            logger.warning("Skipping %s (changed after it was checked): %s", label, _log_safe_path(str(path)))
+            return (ATTACHMENT_BLOCKED if _existing_regular_file(str(path)) else ATTACHMENT_MISSING), None
+        # In the document cache, one of MEDIA_DELIVERY_SAFE_ROOTS, which the policy allows in every mode: an
+        # adapter that checks the path it is handed again (photon's sidecar upload) accepts the snapshot.
+        os.makedirs(DOCUMENT_CACHE_DIR, exist_ok=True)
+        directory = tempfile.mkdtemp(prefix=_SNAPSHOT_DIR_PREFIX, dir=DOCUMENT_CACHE_DIR)
+        snapshot = _AttachmentSnapshot(os.path.join(directory, os.path.basename(safe_path)), directory)
+        try:
+            with open(fd, "rb", closefd=False) as source, open(snapshot.path, "xb") as copy:
+                shutil.copyfileobj(source, copy)
+        except BaseException:
+            snapshot.discard()
+            raise
+        return ATTACHMENT_SENDABLE, snapshot
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+class _SnapshotHandoff:
+    """The one snapshot ``_snapshot_owed_attachment`` has made off the loop, between the worker thread that
+    makes it and the send that waits for it. The worker hands it over; a send whose wait ends without it
+    (cancelled) abandons it. Whichever of the two comes second removes it, under one lock, so neither the
+    fate of the asyncio future nor the event loop's shutdown decides: a copy the worker writes after its
+    send was cancelled is removed by the worker, and one made before is removed by the send."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._abandoned = False
+        self._made: Optional[_AttachmentSnapshot] = None
+
+    def hand_over(self, made: Tuple[str, Optional[_AttachmentSnapshot]]) -> Tuple[str, Optional[_AttachmentSnapshot]]:
+        """In the worker, with what ``snapshot_attachment`` returned."""
+        with self._lock:
+            late = self._abandoned
+            if not late:
+                self._made = made[1]
+        if late and made[1] is not None:
+            made[1].discard()
+        return made
+
+    def abandon(self) -> None:
+        """In the send, once its wait for the worker ended without the snapshot."""
+        with self._lock:
+            self._abandoned, made, self._made = True, self._made, None
+        if made is not None:
+            made.discard()
 
 
 SUPPORTED_DOCUMENT_TYPES = {
@@ -1250,6 +1424,55 @@ MEDIA_EXTENSIONLESS_TAG_RE = re.compile(
     r'''[`"'*_]{0,3}\s*''',
     re.IGNORECASE)
 
+# declared_media: the anchors every MEDIA: path starts with, and what may follow a bare path on its line
+# (whitespace, closing quotes, emphasis and punctuation) without the tag naming more than that path.
+_MEDIA_PATH_ANCHOR_RE = re.compile(r'(?:~/|/|[A-Za-z]:[/\\])')
+_MEDIA_TAG_CLOSERS = " \t\r\f\v`\"'*_,.;:!?)]}" + _MEDIA_CJK_TERMINATORS
+_MEDIA_TOKEN_RE = re.compile(r"MEDIA:\s*", re.IGNORECASE)
+
+
+def _media_declarations(content: str) -> List[Tuple[int, int, str, bool]]:
+    """The one parse of the ``MEDIA:`` declarations of an owner message's reply, ``[(start, end, path,
+    ambiguous), ...]`` in order, *start*:*end* the tag's span in *content*: ``declared_media`` reads the paths
+    and ``_owed_text`` deletes the spans, so what the reply owes and what its chat shows are one parse.
+    Outside a quoted path and a code span, the next ``MEDIA:`` or the end of its line ends a declaration;
+    within that, the tag grammar of ``declared_media`` ends its path. A bare path that grammar ends before
+    more than closing punctuation, whatever its extension, is ambiguous, its declaration the rest of that
+    stretch."""
+    scan = _mask_media_scan_text(content, declarations=True)
+    codes = [m.span() for m in _INLINE_CODE_RE.finditer(scan) if m.group(0)[1:-1].lstrip()[:6].upper() == "MEDIA:"]
+    found: List[Tuple[int, int, str, bool]] = []
+    pos = 0
+    for token in _MEDIA_TOKEN_RE.finditer(scan):
+        at, path_at = token.start(), token.end()
+        if at < pos:
+            continue  # inside the declaration before it: a quoted path or a code span
+        code = next(((s, e) for s, e in codes if s < at < e), None)
+        if code is not None:  # a whole tag in inline code ends at the code span's closing backtick
+            path = _normalize_media_tag_path(scan[code[0] + 1:code[1] - 1].lstrip()[6:])
+            if _MEDIA_PATH_ANCHOR_RE.match(path):
+                found.append((*code, path, False))
+            pos = code[1]
+            continue
+        line_end = len(scan) if (nl := scan.find("\n", path_at)) < 0 else nl
+        quoted = scan[path_at:path_at + 1] in ("`", '"', "'")
+        nxt = None if quoted else _MEDIA_TOKEN_RE.search(scan, path_at, line_end)
+        limit = nxt.start() if nxt else line_end
+        start = at - len(re.search(r"[`\"'*_]{0,3}$", scan[pos:at]).group())
+        match = MEDIA_TAG_CLEANUP_RE.match(scan, start, limit) or MEDIA_EXTENSIONLESS_TAG_RE.match(scan, start, limit)
+        path = _normalize_media_tag_path(match.group("path")) if match else ""
+        if not path:
+            continue  # no path, or a relative one: no declaration
+        rest = scan[match.end("path"):limit]
+        if not quoted and rest.strip(_MEDIA_TAG_CLOSERS):
+            end = match.end("path") + len(rest.rstrip())
+            found.append((start, end, _normalize_media_tag_path(content[match.start("path"):end]), True))
+        else:
+            end = match.end()
+            found.append((start, end, path, False))
+        pos = end
+    return found
+
 
 def _match_extensionless_path(scan_text: str, match: re.Match) -> Optional[tuple[str, int]]:
     """Extensionless MEDIA tag match -> validated on-disk ``(safe_path, end_offset)`` or None: the
@@ -1326,12 +1549,13 @@ def _terminal_sentinel_start(text: str) -> int:
     return start if start < end else -1
 
 
-def _mask_media_scan_text(text: str) -> str:
+def _mask_media_scan_text(text: str, *, declarations: bool = False) -> str:
     """Offset-preserving mask of protected spans (code, quotes, JSON string values) and of a
     terminal ``<|eos|>`` sentinel, so a tag glued to it ends on whitespace like any other.
+    ``declarations``: see ``_mask_protected_spans``.
     BasePlatformAdapter is defined later in this module; resolved at call time."""
     A = BasePlatformAdapter
-    masked = A._mask_json_string_media(A._mask_protected_spans(text))
+    masked = A._mask_json_string_media(A._mask_protected_spans(text, declarations=declarations))
     start = _terminal_sentinel_start(text)
     if start >= 0:
         masked = _blank_spans(masked, [(start, len(text.rstrip()))])
@@ -1536,13 +1760,104 @@ def _append_text(existing: Optional[str], new: Optional[str]) -> str:
 
 @dataclass
 class _ExtractedResponse:
-    """Deliverable parts of a handler response (see ``_extract_response_content``)."""
+    """Deliverable parts of a handler response (see ``_extract_response_content``). ``ids``: the
+    component id of each image, MEDIA file and local file (parallel lists), when they are not the
+    default by position (a later start sending only what a reply still owes). ``ambiguous``: the
+    positions in ``media_files`` of the declarations ``declared_media`` found ambiguous; each is stored
+    with its component and refused by its send."""
     text_content: str
     images: list
     media_files: list
     local_files: list
     force_document_attachments: bool
     pre_extract: str
+    ids: Optional[Dict[str, list]] = None
+    ambiguous: frozenset = frozenset()
+
+    def component_ids(self) -> Dict[str, list]:
+        if self.ids is not None:
+            return self.ids
+        return {"images": [f"image:{i}" for i in range(len(self.images))],
+                "media": [f"media:{i}" for i in range(len(self.media_files))],
+                "files": [f"file:{i}" for i in range(len(self.local_files))]}
+
+    def components(self) -> List[Dict[str, Any]]:
+        """What delivering this reply requires, each with its component id and what its send needs
+        (gateway/delivery_ledger.py, record_components): the text, then every attachment."""
+        ids = self.component_ids()
+        parts: List[Dict[str, Any]] = [{"id": "text", "kind": "text", "text": self.text_content}] \
+            if self.text_content else []
+        parts += [{"id": cid, "kind": "image", "url": url, "alt": alt}
+                  for (url, alt), cid in zip(self.images, ids["images"])]
+        parts += [{"id": cid, "kind": "media", "path": path, "voice": bool(voice),
+                   "as_document": self.force_document_attachments,
+                   **({"ambiguous": True} if index in self.ambiguous else {})}
+                  for index, ((path, voice), cid) in enumerate(zip(self.media_files, ids["media"]))]
+        parts += [{"id": cid, "kind": "file", "path": path, "as_document": self.force_document_attachments}
+                  for path, cid in zip(self.local_files, ids["files"])]
+        return parts
+
+    @classmethod
+    def of_attachments(cls, parts: List[Dict[str, Any]]) -> "_ExtractedResponse":
+        """The attachments among stored components *parts*, under their own ids."""
+        images = [p for p in parts if p.get("kind") == "image"]
+        media = [p for p in parts if p.get("kind") == "media"]
+        files = [p for p in parts if p.get("kind") == "file"]
+        return cls(text_content="", images=[(p["url"], p.get("alt") or "") for p in images],
+                   media_files=[(p["path"], bool(p.get("voice"))) for p in media],
+                   local_files=[p["path"] for p in files],
+                   force_document_attachments=any(p.get("as_document") for p in media + files), pre_extract="",
+                   ids={"images": [p["id"] for p in images], "media": [p["id"] for p in media],
+                        "files": [p["id"] for p in files]},
+                   ambiguous=frozenset(index for index, p in enumerate(media) if p.get("ambiguous")))
+
+
+def _same_component(held: Dict[str, Any], part: Dict[str, Any]) -> bool:
+    """*held* (a stored component) is *part* of this reply: same id, kind and source."""
+    return (held.get("id") == part.get("id") and held.get("kind") == part.get("kind")
+            and all(held.get(key) == part.get(key) for key in ("url", "path")))
+
+
+def _component_outcome(component_done: Optional[Callable], ids: Any, result: Any) -> None:
+    """Report one send's result for the components it carried (``ids``; None entries are untracked)."""
+    tracked = [cid for cid in (ids or ()) if cid]
+    if component_done is not None and tracked:
+        component_done(tracked, bool(getattr(result, "success", False)))
+
+
+class _OwedReply:
+    """A reply whose components are stored (``BasePlatformAdapter.owe_explicit_reply``) and whose text
+    reaches the chat by other means: a stream, an edit, or the queued lane's ledgered send. ``withheld``:
+    its components could not be stored, so nothing of it may be sent (delivery_ledger.ReplyNotStored)."""
+
+    def __init__(self, adapter: "BasePlatformAdapter", source: Any, session_key: str,
+                 obligation_id: Optional[str], held: list, extracted: "_ExtractedResponse", *,
+                 withheld: bool = False) -> None:
+        self.adapter, self.source, self.session_key = adapter, source, session_key
+        self.obligation_id, self.held, self.extracted = obligation_id, held, extracted
+        self.withheld = withheld
+
+    async def finish(self, *, text_delivered: bool, metadata: Optional[Dict[str, Any]] = None) -> bool:
+        """The text reached the chat (``text_delivered``): it is recorded delivered (a ledgered send's
+        row is left as it is), then the attachments still owed are sent. A text that did not reach the
+        chat, or a withheld reply, sends nothing more: the reply stays owed. True when every component
+        was delivered."""
+        if not text_delivered or self.withheld:
+            return False
+        if self.obligation_id and self.extracted.text_content:
+            from gateway.delivery_ledger import record_delivered
+            source = self.source
+            try:
+                await asyncio.to_thread(
+                    record_delivered, obligation_id=self.obligation_id, session_key=self.session_key,
+                    platform=str(getattr(source.platform, "value", source.platform)), chat_id=source.chat_id,
+                    thread_id=getattr(source, "thread_id", None), content=self.extracted.text_content,
+                    adapter_profile=getattr(self.adapter, "_owner_profile", None))
+            except Exception:
+                logger.warning("Recording a reply's delivered text failed; the reply stays owed", exc_info=True)
+        return await self.adapter._deliver_owed_attachments(
+            MessageEvent(text="", source=self.source), self.extracted, dict(metadata or {}),
+            obligation_id=self.obligation_id, held=self.held, session_key=self.session_key)
 
 
 _PLAINTEXT_GATEWAY_RESTART_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -1708,6 +2023,7 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
     turn sees the whole burst; with ``merge_text`` rapid TEXT follow-ups append instead of
     replace."""
     existing = pending_messages.get(session_key)
+    from gateway.shutdown_flush import carry_inbound_records
     if existing:
         existing_type = getattr(existing, "message_type", None)
         existing_is_photo = existing_type == MessageType.PHOTO
@@ -1737,13 +2053,16 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
             for attr in ("_gateway_pending_stt_text", "_gateway_pending_stt_transcripts"):
                 if hasattr(existing, attr):
                     delattr(existing, attr)
+            carry_inbound_records(existing, event)  # its inbound record now rides the merged event
             return
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             existing.absorb_turn_input(event)
+            carry_inbound_records(existing, event)
             return
+        carry_inbound_records(event, existing)  # replaced: its record rides the event that replaced it
     pending_messages[session_key] = event
 
 
@@ -3205,16 +3524,54 @@ class BasePlatformAdapter(ABC):
             if (safe_path := _validated_delivery_path(media_path, session_key, "MEDIA directive path", dropped))]
 
     @staticmethod
+    def _reply_media(media_files, session_key: str = "", *, owed: bool) -> List[Tuple[str, bool]]:
+        """The MEDIA: attachments of a reply, each checked by ``attachment_verdict``: a sendable one under the
+        host path it resolved to. An owner message's reply (*owed*, ``_owed_media``) keeps each file it
+        declares, an unsendable one under its declared path: the reply requires it, and its send records it
+        missing or blocked (``_deliver_owed_attachments``). Any other reply passes ``extract_media``'s and
+        drops an unsendable one."""
+        kept = []
+        for media_path, is_voice in media_files or []:
+            _verdict, safe_path = attachment_verdict(media_path, session_key)
+            if safe_path or owed:
+                kept.append((safe_path or str(media_path), bool(is_voice)))
+        return kept
+
+    @classmethod
+    def _owed_media(cls, content: str, session_key: str = "") -> Tuple[List[Tuple[str, bool]], frozenset]:
+        """The MEDIA: attachments an owner message's reply *content* requires: every declaration
+        (``declared_media``, parsed before any extension, existence or policy filtering), each checked by
+        ``_reply_media``, and the positions among them of the ambiguous ones, kept under their declared text
+        and never checked: their send refuses them (``_ExtractedResponse.ambiguous``)."""
+        media: List[Tuple[str, bool]] = []
+        ambiguous = set()
+        for path, voice, unbounded in cls.declared_media(content):
+            if unbounded:
+                ambiguous.add(len(media))
+                media.append((path, voice))
+            else:
+                media += cls._reply_media([(path, voice)], session_key, owed=True)
+        return media, frozenset(ambiguous)
+
+    @staticmethod
+    def _reply_local_files(file_paths, session_key: str = "") -> List[str]:
+        """The bare local files a reply names (``extract_local_files``: files on disk), each checked by
+        ``attachment_verdict``. A named path is not a declared attachment: one the policy refuses is dropped."""
+        return [safe for path in file_paths or []
+                if (safe := attachment_verdict(path, session_key, label="local file path")[1])]
+
+    @staticmethod
     def filter_local_delivery_paths(file_paths, session_key: str = "") -> list[str]:
         """Drop unsafe bare local file paths and normalize accepted paths."""
         safe_paths = (_validated_delivery_path(p, session_key, "local file path") for p in file_paths or [])
         return [p for p in safe_paths if p]
 
     @staticmethod
-    def _mask_protected_spans(content: str) -> str:
+    def _mask_protected_spans(content: str, *, declarations: bool = False) -> str:
         """Blank fenced code, inline code and blockquotes (length-preserving so regex offsets stay
         valid) against MEDIA: false positives; backtick-quoted paths inside MEDIA: tags stay
-        scannable."""
+        scannable. ``declarations`` (``declared_media``): a whole tag in inline code stays scannable
+        whether or not its file validates."""
         spans: list = [m.span() for m in _FENCED_CODE_RE.finditer(content)]
         for m in _INLINE_CODE_RE.finditer(content):
             start = m.start()
@@ -3226,7 +3583,7 @@ class BasePlatformAdapter(ABC):
             inner = m.group(0)[1:-1].strip()
             if inner.upper().startswith("MEDIA:"):
                 candidate = _normalize_media_tag_path(inner[6:])
-                if candidate and validate_media_delivery_path(candidate):
+                if candidate and (declarations or validate_media_delivery_path(candidate)):
                     continue  # Real deliverable tag in inline code — keep it scannable
             spans.append((start, m.end()))
         spans.extend(m.span() for m in re.finditer(r'^>.*$', content, re.MULTILINE))
@@ -3295,6 +3652,44 @@ class BasePlatformAdapter(ABC):
         return media, cleaned
 
     @staticmethod
+    def declared_media(content: str) -> List[Tuple[str, bool, bool]]:
+        """Every ``MEDIA:`` file *content* declares, ``[(path, is_voice, ambiguous), ...]`` in order: what an
+        owner message's reply requires (``_owed_media``). Where a path ends is decided by the tag grammar
+        alone (``_media_declarations``), never by whether a file exists, its extension is deliverable or the
+        media policy allows it, so no other path ever stands in for the declared one. Outside a quoted path and
+        a code span, the next ``MEDIA:`` ends a declaration, as its line's end does. A quoted path ends at its
+        closing quote; a whole tag in inline code (#35695) at the code span's closing backtick, spaces
+        included; a bare path with a deliverable extension at that extension (``MEDIA_TAG_CLEANUP_RE``, spaces
+        allowed). Any other bare path ends where ``MEDIA_EXTENSIONLESS_TAG_RE`` ends it. When the line of a
+        bare path goes on after it (before the next ``MEDIA:``) with more than closing punctuation, the tag
+        could as well name a longer path with spaces (#24032; ``MEDIA:/x/report.pdf secret.log``), so it is
+        *ambiguous*: declared under the rest of its line, and refused by its send
+        (``_snapshot_owed_attachment``). A tag in fenced code, a quote or a JSON string
+        value is an example, a relative path names nothing: neither is a declaration. The reply's text is the
+        same parse's (``_owed_text``), as are its streamed and queued texts (``_owed_display_text``,
+        gateway/run.py); ``extract_media`` still decides what other replies send and show."""
+        has_voice_tag = "[[audio_as_voice]]" in content
+        declared: Dict[str, Tuple[bool, bool]] = {}
+        for _start, _end, path, ambiguous in _media_declarations(content):
+            with contextlib.suppress(OSError, RuntimeError, ValueError):  # a crafted ~\x00 path names nothing
+                path = os.path.expanduser(path)
+                voice = has_voice_tag and os.path.splitext(path)[1].lower() in _AUDIO_EXTS
+                declared.setdefault(path, (voice, ambiguous))
+        return [(path, voice, ambiguous) for path, (voice, ambiguous) in declared.items()]
+
+    @staticmethod
+    def _owed_text(content: str) -> str:
+        """The text of an owner message's reply *content* as its chat shows it: without the spans of the
+        declarations its attachments come from (``_media_declarations``), an ambiguous one's included, its
+        ``[[audio_as_voice]]`` / ``[[as_document]]`` markers and, after a declaration, a terminal ``<|eos|>``."""
+        spans = [(start, end) for start, end, _path, _ambiguous in _media_declarations(content)]
+        if spans and (eos := _terminal_sentinel_start(content)) >= 0:
+            spans.append((eos, len(content.rstrip())))
+        markers = [m.span() for m in re.finditer(r"\[\[(?:audio_as_voice|as_document)\]\]", content)]
+        text = _delete_spans(content, spans + markers)
+        return re.sub(r'\n{3,}', '\n\n', text).strip() if spans else text
+
+    @staticmethod
     def strip_media_directives_for_display(text: str) -> str:
         """Strip MEDIA: directives from streamed/display text. Known-extension tags are
         removed unconditionally (as ``MEDIA_TAG_CLEANUP_RE``); extension-less tags only when
@@ -3302,6 +3697,15 @@ class BasePlatformAdapter(ABC):
         if not _has_media_directives(text):
             return text
         return re.sub(r'\n{3,}', '\n\n', _strip_media_tag_directives(text)).rstrip()
+
+    @staticmethod
+    def _owed_display_text(text: str) -> str:
+        """``strip_media_directives_for_display`` for an owner message's streamed reply: the text of the one
+        parse its attachments come from (``_owed_text``), as its other lanes show it, so every declaration's
+        span goes whether or not its file is there or the policy allows it. Any other reply keeps the old."""
+        if not text or not _has_media_directives(text):
+            return text
+        return re.sub(r'\n{3,}', '\n\n', BasePlatformAdapter._owed_text(text)).rstrip()
 
     @staticmethod
     def extract_local_files(content: str) -> tuple[list[str], str]:
@@ -3808,6 +4212,8 @@ class BasePlatformAdapter(ABC):
             if event.text:
                 state.event.text = _append_text(state.event.text, event.text)
             state.event.absorb_reply_expected(event)
+            from gateway.shutdown_flush import carry_inbound_records
+            carry_inbound_records(state.event, event)
             latest_message_id = getattr(event, "message_id", None)
             latest_anchor = latest_message_id or getattr(event, "reply_to_message_id", None)
             if latest_message_id is not None:
@@ -3852,8 +4258,15 @@ class BasePlatformAdapter(ABC):
         state = self._text_debounce_store().pop(session_key, None)
         if state is not None:
             state.cancel_timer()
+            self._discard_inbound_records(state.event)
         from gateway.session_ingress_burst import discard_busy_burst
         discard_busy_burst(self, session_key)
+
+    def _discard_inbound_records(self, event: Optional[MessageEvent]) -> None:
+        """A queued message is dropped on purpose (/stop, /new, /reset): its records go with it."""
+        discard = getattr(self.gateway_runner, "_discard_inbound_records", None)
+        if callable(discard) and event is not None:
+            discard(event)
 
     # ── Session task + guard ownership helpers: paired with the _session_tasks owner map so
     # reconciliation is deterministic across completion, /stop /new /reset, and stale-lock heal.
@@ -3937,7 +4350,7 @@ class BasePlatformAdapter(ABC):
                 logger.debug("[%s] Session cancellation raised while unwinding %s", self.name,
                              session_key, exc_info=True)
         if discard_pending:
-            self._pending_messages.pop(session_key, None)
+            self._discard_inbound_records(self._pending_messages.pop(session_key, None))
             self._discard_text_debounce(session_key)
         if release_guard:
             self._release_session_guard(session_key)
@@ -3994,27 +4407,77 @@ class BasePlatformAdapter(ABC):
         # Identity FIRST: every key below (routing check, guard lookup, batch lane) derives from it.
         if self._drop_unresolved(event):
             return
-        expected_session_key = str((event.metadata or {}).get("gateway_session_key") or "").strip()
-        # Explicitly routed events already name their destination; recovering a
-        # different topic would redirect them and yield before the session claim.
-        if (not expected_session_key and getattr(self, "_topic_recovery_fn", None) is not None
-                and event.source.platform == Platform.TELEGRAM and event.source.chat_type == "dm"):
-            await asyncio.to_thread(self._apply_topic_recovery, event)
-        session_key = self._event_session_key(event)
-        if expected_session_key and session_key != expected_session_key:
-            logger.warning("Dropping internally routed event: expected session=%s derived=%s",
-                           expected_session_key, session_key)
+        # An owner message is on disk before anything awaits or accepts it: until a turn claims it, or
+        # the busy path queues or hands it on, its inbound record is the copy a restart keeps.
+        if not await self._store_inbound(event, self._event_session_key(event), on_arrival=True):
             return
-        from gateway.session_ingress_burst import burst_gate
-        behind_burst = await burst_gate(self, event, session_key)  # a serial reader's command waits too
-        # On-entry self-heal: clear a guard whose owner task already exited.
-        if session_key in self._active_sessions:
-            self._heal_stale_session_lock(session_key)
-        if session_key in self._active_sessions or behind_burst:
-            await self._handle_message_while_active(event, session_key)
-            return
-        # Guard installed synchronously BEFORE the task spawns so a second message can't race in.
-        event._gateway_accepted = self._start_session_processing(event, session_key)
+        handed_on = ended = False
+        try:
+            expected_session_key = str((event.metadata or {}).get("gateway_session_key") or "").strip()
+            # Explicitly routed events already name their destination; recovering a
+            # different topic would redirect them and yield before the session claim.
+            if (not expected_session_key and getattr(self, "_topic_recovery_fn", None) is not None
+                    and event.source.platform == Platform.TELEGRAM and event.source.chat_type == "dm"):
+                await asyncio.to_thread(self._apply_topic_recovery, event)
+            session_key = self._event_session_key(event)
+            if getattr(event, "_inbound_record_key", None) not in (None, session_key):
+                await self._store_inbound(event, session_key, refuse=False)  # topic recovery re-keyed it
+            if expected_session_key and session_key != expected_session_key:
+                logger.warning("Dropping internally routed event: expected session=%s derived=%s",
+                               expected_session_key, session_key)
+                ended = True
+                return
+            from gateway.session_ingress_burst import burst_gate
+            behind_burst = await burst_gate(self, event, session_key)  # a serial reader's command waits too
+            # On-entry self-heal: clear a guard whose owner task already exited.
+            if session_key in self._active_sessions:
+                self._heal_stale_session_lock(session_key)
+            if session_key in self._active_sessions or behind_burst:
+                await self._handle_message_while_active(event, session_key)
+                ended = True
+                return
+            # Guard installed synchronously BEFORE the task spawns so a second message can't race in.
+            event._gateway_accepted = handed_on = self._start_session_processing(event, session_key)
+            ended = True
+        finally:
+            if not handed_on:  # the task settles a message it took; nothing else will
+                self._settle_unclaimed_inbound(event, ended=ended)
+
+    async def _store_inbound(self, event: MessageEvent, session_key: str, *, on_arrival: bool = False,
+                             refuse: bool = True) -> bool:
+        """Store an owner message's inbound record through the runner (an awaited off-loop write,
+        gateway/run_inbound.py). True when it may go on: stored, or it needs no record (internal, a
+        managed /acp task, already stored under this key, no runner). On failure the owner is told it
+        was not processed (``refuse``) and False is returned. Arrivals store in arrival order."""
+        store = getattr(self.gateway_runner, "_store_inbound_record", None)
+        if (not inspect.iscoroutinefunction(store) or event.internal
+                or (getattr(event, "_inbound_record_id", None)
+                    and getattr(event, "_inbound_record_key", None) == session_key)
+                or self._is_acp_managed(event)):
+            return True
+        if on_arrival:
+            lock = self.__dict__.get("_inbound_arrival_lock")
+            if lock is None:
+                lock = self.__dict__["_inbound_arrival_lock"] = asyncio.Lock()
+            async with lock:
+                stored = await store(event, session_key)
+        else:
+            stored = await store(event, session_key)
+        if stored or not refuse:
+            return bool(stored)
+        try:
+            await self._send_with_retry(
+                chat_id=event.source.chat_id, content=self.gateway_runner._INBOUND_RECORD_REFUSED,
+                reply_to=_reply_anchor_for_event(event),
+                metadata=_mark_notify_metadata(_thread_metadata_for_event(event)))
+        except Exception:
+            logger.warning("[%s] Could not tell the owner a message was not stored", self.name, exc_info=True)
+        return False
+
+    def _settle_unclaimed_inbound(self, event: MessageEvent, *, ended: bool) -> None:
+        settle = getattr(self.gateway_runner, "_settle_unclaimed_inbound", None)
+        if callable(settle) and getattr(event, "_inbound_record_id", None):
+            settle(event, ended=ended)
 
     def _shared_runtime_owns_input(self, event: MessageEvent) -> bool:
         """True when a non-command input belongs to the shared runtime's session authority."""
@@ -4209,6 +4672,183 @@ class BasePlatformAdapter(ABC):
         record_delivery(tts_result)
         return bool(caption and getattr(tts_result, "success", False))
 
+    def _final_unledgered(self, event: MessageEvent, is_ephemeral_response: bool) -> bool:
+        """The final text is sent without a ledger row: an ephemeral reply, or the reply to a command
+        (a managed /acp answer is always ledgered: its ledger row is the receipt's evidence)."""
+        if is_ephemeral_response:
+            return True
+        return (getattr(event, "_acp_admission", None) is None and not getattr(event, "_acp_handed_off", False)
+                and str(event.text or "").lstrip().startswith(("/", self.typed_command_prefix or "!")))
+
+    async def _record_reply_components(self, source: Any, session_key: str, answer_ref: Optional[str],
+                                       extracted: "_ExtractedResponse", *, cut_short: bool = False,
+                                       kind: Optional[str] = None,
+                                       answer_stored: bool = False) -> "tuple[Optional[str], list]":
+        """Store what the reply owed under *answer_ref* (an owner message's record and run, gateway/
+        run_inbound.py) requires, before any of it is sent (delivery_ledger.record_components): its text
+        and every attachment, under component ids stable within the reply, as the run's answer or as a
+        notice sent instead (*kind*, delivery_ledger.REPLY: each under its own obligation). ``cut_short``:
+        the run did not end its message (a restart cut it short; its record stays), so this reply is
+        marked as one that does not settle the message by itself; so is a notice whose run had already
+        stored its answer (``answer_stored``, delivery_ledger.ANSWER_STORED). Returns the obligation id and the
+        components it holds, with their states (an earlier store of this reply, partly delivered, wins).
+        ``(None, [])`` only when nothing tracks the reply: it has no reference (not an owner message's),
+        or the ledger is off (the sends themselves are then the proof). Raises
+        ``delivery_ledger.ReplyNotStored`` when the store failed: nothing of the reply may be sent."""
+        if not answer_ref:
+            return None, []
+        from gateway.delivery_ledger import (
+            ANSWER_STORED, CUT_SHORT, REPLY, REPLY_ANSWER, REPLY_NOTICE, InboundObligation, ReplyNotStored,
+            ledger_enabled, record_components)
+        kind = kind or REPLY_ANSWER
+        flags = {**({CUT_SHORT: True} if cut_short else {}),
+                 **({ANSWER_STORED: True} if answer_stored and kind == REPLY_NOTICE else {})}
+        try:
+            if not await asyncio.to_thread(ledger_enabled):
+                return None, []
+            obligation_id = InboundObligation.to(session_key, answer_ref, source).reply_id(kind)
+            components = [{**part, REPLY: kind, **flags} for part in extracted.components()]
+            return obligation_id, await asyncio.to_thread(record_components, obligation_id, components)
+        except Exception as exc:
+            logger.warning("[%s] Storing the components of an owner message's reply failed; nothing of it is "
+                           "sent, and its record and its source stay for the next start", self.name, exc_info=True)
+            raise ReplyNotStored(str(exc)) from exc
+
+    async def _mark_components(self, obligation_id: str, outcomes: Dict[str, str]) -> List[str]:
+        """``delivery_ledger.mark_components`` off the loop; [] (logged) when it fails."""
+        from gateway.delivery_ledger import mark_components
+        try:
+            return await asyncio.to_thread(mark_components, obligation_id, outcomes)
+        except Exception:
+            logger.warning("[%s] Recording attachment outcomes failed; the reply stays owed", self.name,
+                           exc_info=True)
+            return []
+
+    async def _deliver_owed_attachments(
+        self, event: MessageEvent, extracted: "_ExtractedResponse", metadata: Dict[str, Any], *,
+        obligation_id: Optional[str], held: list, session_key: str = "",
+        record_delivery: Optional[Callable] = None, anything_sent: bool = True) -> bool:
+        """Send the attachments of *extracted* that the reply's stored components (*held*) do not
+        already show delivered, and record each one's outcome under *obligation_id* as soon as the
+        sends end, a cancellation included. It is the one sender of an owner message's attachments (the
+        adapter's final, ``_OwedReply.finish``, ``redeliver_owed_attachments``). Each local attachment is
+        checked right before its own send, after the sends before it (``snapshot_attachment``: the policy
+        and the file of now), and what that send uploads is a snapshot of the very file the check approved,
+        removed once the send ends, however it ends. One that is gone or refused is never sent: it is
+        recorded ``missing`` or ``blocked`` (never dropped, never delivered), logged, and the chat is told
+        once. An attachment the stored components do not name (another reply already holds this
+        obligation) is sent but proves nothing. True when every attachment of *extracted* is delivered: the
+        proof with the ledger off."""
+        parts = {p["id"]: p for p in extracted.components() if p["kind"] != "text"}
+        tracked = {c["id"]: c for c in held if c.get("id") in parts and _same_component(c, parts[c["id"]])}
+        skip = frozenset(cid for cid, c in tracked.items() if c.get("state") == "delivered")
+        outcomes: Dict[str, str] = {}
+
+        def component_done(ids: list, success: bool) -> None:
+            for cid in ids:
+                outcomes[cid] = "delivered" if success else "failed"
+
+        @contextlib.asynccontextmanager
+        async def upload(cid: str):
+            """The file the send of attachment *cid* uploads, None when it is not sent."""
+            verdict, snapshot = await self._snapshot_owed_attachment(event.source, parts[cid], session_key)
+            if snapshot is None:
+                await self._record_unsendable_attachments(
+                    event.source, obligation_id, parts, tracked, {cid: verdict}, metadata)
+                yield None
+                return
+            try:
+                yield snapshot.path
+            finally:
+                snapshot.discard()
+        try:
+            await self._deliver_attachments(
+                event, extracted, metadata, anything_sent=anything_sent,
+                record_delivery=record_delivery or (lambda _result: None), component_done=component_done,
+                skip=skip, upload=upload)
+        finally:
+            recorded = {cid: state for cid, state in outcomes.items() if cid in tracked}
+            if obligation_id and recorded:
+                await asyncio.shield(self._mark_components(obligation_id, recorded))
+        return all(cid in skip or outcomes.get(cid) == "delivered" for cid in parts)
+
+    async def _snapshot_owed_attachment(self, source: Any, part: Dict[str, Any], session_key: str
+                                        ) -> Tuple[str, Optional[_AttachmentSnapshot]]:
+        """``snapshot_attachment`` of one stored attachment *part*, off the loop, inside the routed profile's
+        media scope. A declaration ``declared_media`` found ambiguous is refused (``blocked``) without a look
+        at any file. A send cancelled while its snapshot is made is cancelled, never sent, and leaves no
+        snapshot behind, however late its worker writes it (``_SnapshotHandoff``)."""
+        if part.get("ambiguous"):
+            logger.warning("[%s] Refusing an ambiguous MEDIA: tag (its line goes on after the path): %s",
+                           self.name, _log_safe_path(str(part["path"])))
+            return ATTACHMENT_BLOCKED, None
+        scope = self._media_delivery_scope(source)
+        label = "MEDIA directive path" if part["kind"] == "media" else "local file path"
+        handoff = _SnapshotHandoff()
+
+        def prepare() -> Tuple[str, Optional[_AttachmentSnapshot]]:
+            with scope:
+                return handoff.hand_over(snapshot_attachment(part["path"], session_key, label=label))
+        try:
+            return await asyncio.to_thread(prepare)
+        except BaseException:
+            handoff.abandon()
+            raise
+
+    async def owe_explicit_reply(self, source: Any, session_key: str, answer_ref: Optional[str], text: str,
+                                 response: str, *, attachments: bool = True) -> "_OwedReply":
+        """The components of a reply whose attachments are its explicit ``MEDIA:`` tags only (a streamed
+        final, the queued first response: gateway/run_turn.py), stored before what is still to be sent
+        (``_record_reply_components``). *text* is the reply's text as it reaches the chat; without
+        ``attachments`` the reply requires its text only. ``_OwedReply.finish`` sends the rest."""
+        media: list = []
+        ambiguous: frozenset = frozenset()
+        if attachments and response:
+            with self._media_delivery_scope(source):
+                media, ambiguous = self._owed_media(response, session_key)
+        from gateway.delivery_ledger import ReplyNotStored
+        extracted = _ExtractedResponse(
+            text_content=(text or "").strip(), images=[], media_files=media, local_files=[],
+            force_document_attachments="[[as_document]]" in (response or ""), pre_extract=response or "",
+            ambiguous=ambiguous)
+        try:
+            obligation_id, held = await self._record_reply_components(source, session_key, answer_ref, extracted)
+        except ReplyNotStored:
+            return _OwedReply(self, source, session_key, None, [], extracted, withheld=True)
+        return _OwedReply(self, source, session_key, obligation_id, held, extracted)
+
+    async def redeliver_owed_attachments(self, source: Any, obligation_id: str, held: list, *,
+                                         session_key: str = "", metadata: Optional[Dict[str, Any]] = None) -> None:
+        """A later start's half of an owner message's reply (gateway/run_startup.py, _settle_stored_inbound):
+        send the attachments its stored components (*held*) still owe, never one already delivered, through
+        ``_deliver_owed_attachments``, which checks each one again right before its send: a file that is gone,
+        or that the current policy refuses, is never sent and never counted (``missing`` / ``blocked``), and
+        the reply stays owed."""
+        owed = [c for c in held if c.get("kind") != "text" and c.get("state") != "delivered"]
+        if owed:
+            await self._deliver_owed_attachments(
+                MessageEvent(text="", source=source), _ExtractedResponse.of_attachments(owed),
+                metadata or {}, obligation_id=obligation_id, held=held, session_key=session_key)
+
+    async def _record_unsendable_attachments(self, source: Any, obligation_id: Optional[str], parts: Dict[str, Any],
+                                             tracked: Dict[str, Any], refused: Dict[str, str],
+                                             metadata: Optional[Dict[str, Any]]) -> None:
+        """The attachments of an owner message's reply the check before their send refused (*refused*:
+        component id -> ``missing`` / ``blocked``): each tracked one is recorded in that state, every one is
+        logged at ERROR, and the chat is told when a state is new (an untracked one: each time)."""
+        marks = {cid: verdict for cid, verdict in refused.items() if cid in tracked}
+        changed = set(await self._mark_components(obligation_id, marks)) if obligation_id and marks else set()
+        for cid, verdict in refused.items():
+            path = str(parts[cid]["path"])
+            logger.error("[%s] An attachment of an owner message's reply (obligation %s) is not sent: %s %s; the "
+                         "reply is not delivered and its record stays", self.name, obligation_id,
+                         "gone from" if verdict == ATTACHMENT_MISSING
+                         else "refused by the media delivery policy (or as an ambiguous MEDIA: tag):",
+                         _log_safe_path(path))
+            if cid in changed or cid not in tracked:
+                await self._notify_media_delivery_failure(
+                    source.chat_id, path, is_voice=bool(parts[cid].get("voice")), metadata=metadata or None)
+
     async def _record_delivery_obligation(
         self, event: MessageEvent, session_key: str, text_content: str,
         delivery_adapter: "BasePlatformAdapter", is_ephemeral_response: bool) -> Optional[str]:
@@ -4216,36 +4856,57 @@ class BasePlatformAdapter(ABC):
         next boot; best-effort, skips slash-command and ephemeral replies. Returns the obligation id
         or None."""
         _acp = getattr(event, "_acp_admission", None)
-        # A managed /acp answer is always ledgered: its ledger row is the receipt's evidence.
         _handed_off = getattr(event, "_acp_handed_off", False)  # answers a chained follow-up instead
-        if is_ephemeral_response or (_acp is None and not _handed_off and str(event.text or "").lstrip().startswith(
-                ("/", self.typed_command_prefix or "!"))):
+        if self._final_unledgered(event, is_ephemeral_response):
             return None
         try:
             from gateway.delivery_ledger import (
-                compute_obligation_id, ledger_enabled, mark_attempting, record_obligation)
+                ObligationTaken, compute_obligation_id, inbound_obligation_id, ledger_enabled, mark_attempting,
+                record_obligation)
             if not await asyncio.to_thread(ledger_enabled):
                 return None
             source = event.source
+            platform = str(getattr(source.platform, "value", source.platform))
             # ``ledger_message_id`` wins when set: a queued chain's final answers the last message
             # of the chain, not the event that opened it (see ``MessageEvent.ledger_message_id``).
             _ledger_id = getattr(event, "ledger_message_id", None)
             if _ledger_id is None:
                 _ledger_id = getattr(event, "message_id", "")
-            if _handed_off:
-                # This reply answers something other than the managed task the event opened (a
-                # follow-up, an error notice). It must never share the managed answer's obligation id,
-                # or a same-text reply would overwrite that row and erase its ACP correlation.
-                _ledger_id = f"{_ledger_id or ''}#not-acp"
-            obligation_id = compute_obligation_id(
-                session_key, str(_ledger_id or ""), text_content)
-            await asyncio.to_thread(
-                record_obligation, obligation_id=obligation_id, session_key=session_key,
-                platform=str(getattr(source.platform, "value", source.platform)),
-                chat_id=source.chat_id, thread_id=getattr(source, "thread_id", None),
-                content=text_content,
-                adapter_profile=getattr(delivery_adapter, "_owner_profile", None),
-                acp_update_id=_acp.update_id if _acp is not None else None)
+            # The reply to an owner message that has an inbound record (the adapter's final, or the
+            # queued lane's under ``inbound:<recovery id>``, gateway/run_turn.py) is owed under that
+            # record and its destination, the identity startup recovery owes an answered record under
+            # (gateway/run_startup.py, _owe_stored_answer), never the platform message id or the text:
+            # a record still on disk after this obligation (its delete failed) is then recognised as
+            # owed and never sent again, even when this text carries what the transcript lacks.
+            _inbound_ref = getattr(event, "_inbound_ledger_ref", None) or (
+                str(_ledger_id)[len("inbound:"):] if str(_ledger_id or "").startswith("inbound:") else None)
+            if _inbound_ref:
+                # Under the reply's own kind: a notice never takes the answer's obligation (delivery_ledger.REPLY).
+                obligation_id = inbound_obligation_id(
+                    session_key, _inbound_ref, platform=platform, chat_id=source.chat_id,
+                    thread_id=getattr(source, "thread_id", None),
+                    kind=getattr(event, "_inbound_reply_kind", None) or "answer")
+            else:
+                if _handed_off:
+                    # This reply answers something other than the managed task the event opened (a
+                    # follow-up, an error notice). It must never share the managed answer's obligation
+                    # id, or a same-text reply would overwrite that row and erase its ACP correlation.
+                    _ledger_id = f"{_ledger_id or ''}#not-acp"
+                obligation_id = compute_obligation_id(session_key, str(_ledger_id or ""), text_content)
+            # An inbound obligation is insert-only: a later reply of the same input, run and destination
+            # (an error notice, a retry) never takes over the row of an earlier answer, delivered or not.
+            try:
+                await asyncio.to_thread(
+                    record_obligation, obligation_id=obligation_id, session_key=session_key,
+                    platform=platform, chat_id=source.chat_id, thread_id=getattr(source, "thread_id", None),
+                    content=text_content,
+                    adapter_profile=getattr(delivery_adapter, "_owner_profile", None),
+                    acp_update_id=_acp.update_id if _acp is not None else None,
+                    **({"replace": False} if _inbound_ref else {}))
+            except ObligationTaken:
+                logger.warning("[%s] An earlier reply already holds this message's delivery obligation; "
+                               "this one is sent unledgered", self.name)
+                return None
             await asyncio.to_thread(mark_attempting, obligation_id)
             return obligation_id
         except Exception:
@@ -4290,21 +4951,40 @@ class BasePlatformAdapter(ABC):
     async def _deliver_media_attachments(
         self, event: MessageEvent, media_files: list, local_files: list, *,
         force_document_attachments: bool, human_delay: float, metadata: dict[str, Any],
-        record_delivery: Callable) -> None:
+        record_delivery: Callable, media_ids: Optional[list] = None, file_ids: Optional[list] = None,
+        component_done: Optional[Callable] = None, upload: Optional[Callable] = None) -> None:
         """Deliver MEDIA-tag files and detected local files by type: images batched via
         ``send_multiple_images`` unless ``[[as_document]]``; otherwise audio → send_voice (MEDIA
         tags only, never bare local files), video → send_video, else send_document. Every failure is
-        reported. Each send feeds ``record_delivery`` so media-only turns report SUCCESS."""
+        reported. Each send feeds ``record_delivery`` so media-only turns report SUCCESS, and
+        ``component_done`` with the component ids it carried (``media_ids`` / ``file_ids``).
+        ``upload`` (an owner message's reply, ``_deliver_owed_attachments``): each file is sent on its
+        own, and ``upload(component id)``, entered right before its send and left once the send ended,
+        gives the file to send instead, or None when it is not to be sent."""
         from urllib.parse import quote as _quote
 
         def _as_image(path: str) -> bool:
             return Path(path).suffix.lower() in _IMAGE_EXTS and not force_document_attachments
-        _image_paths = [p for p, is_voice in media_files if not is_voice and _as_image(p)]
-        _image_paths += [p for p in local_files if _as_image(p)]
-        if _image_paths:
+        media_ids = list(media_ids) if media_ids is not None else [None] * len(media_files)
+        file_ids = list(file_ids) if file_ids is not None else [None] * len(local_files)
+        _images = [(p, cid) for (p, is_voice), cid in zip(media_files, media_ids) if not is_voice and _as_image(p)]
+        _images += [(p, cid) for p, cid in zip(local_files, file_ids) if _as_image(p)]
+        if _images and upload is None:
             await self._send_image_batch(
-                event, [(f"file://{_quote(p)}", "") for p in _image_paths], metadata, human_delay,
-                record_delivery)
+                event, [(f"file://{_quote(p)}", "") for p, _cid in _images], metadata, human_delay,
+                record_delivery, ids=[cid for _p, cid in _images], component_done=component_done)
+        for _p, cid in _images if upload is not None else ():
+            try:
+                async with upload(cid) as path:
+                    if path is not None:
+                        await self._send_image_batch(
+                            event, [(f"file://{_quote(path)}", "")], metadata, human_delay, record_delivery,
+                            ids=[cid], component_done=component_done)
+            except Exception as err:
+                logger.warning("[%s] Error preparing an image: %s", self.name, err, exc_info=True)
+                failed = SendResult(success=False, error=str(err))
+                record_delivery(failed)
+                _component_outcome(component_done, [cid], failed)
         chat_id = event.source.chat_id
 
         async def _send_one(path: str, *, is_voice: bool, media_tag: bool) -> SendResult:
@@ -4324,36 +5004,51 @@ class BasePlatformAdapter(ABC):
                 if not (isinstance(result.raw_response, dict) and result.raw_response.get("failure_notice_sent")):
                     await self._notify_media_delivery_failure(chat_id, path, is_voice=is_voice, metadata=metadata)
             return result
-        queue = [(p, v, True) for p, v in media_files if v or not _as_image(p)]
+        queue = [(p, v, True, cid) for (p, v), cid in zip(media_files, media_ids) if v or not _as_image(p)]
         if queue:
             logger.info("[%s] Delivering %d non-image MEDIA attachment(s)", self.name, len(queue))
-        queue += [(p, False, False) for p in local_files if not _as_image(p)]
-        for path, is_voice, media_tag in queue:
+        queue += [(p, False, False, cid) for p, cid in zip(local_files, file_ids) if not _as_image(p)]
+        for path, is_voice, media_tag, cid in queue:
             if human_delay > 0:
                 await asyncio.sleep(human_delay)
             try:
-                record_delivery(await _send_one(path, is_voice=is_voice, media_tag=media_tag))
+                if upload is None:
+                    result = await _send_one(path, is_voice=is_voice, media_tag=media_tag)
+                else:
+                    async with upload(cid) as prepared:
+                        if prepared is None:
+                            continue
+                        result = await _send_one(prepared, is_voice=is_voice, media_tag=media_tag)
             except Exception as err:
-                record_delivery(SendResult(success=False, error=str(err)))
+                result = SendResult(success=False, error=str(err))
                 if media_tag:
                     logger.warning("[%s] Error sending media: %s", self.name, err)
                 else:
                     logger.error("[%s] Error sending local file %s: %s", self.name, path, err)
+            record_delivery(result)
+            _component_outcome(component_done, [cid], result)
 
     async def _send_image_batch(
         self, event: MessageEvent, images: list, metadata: dict[str, Any], human_delay: float,
-        record_delivery: Callable) -> None:
+        record_delivery: Callable, *, ids: Optional[list] = None, component_done: Optional[Callable] = None) -> None:
         """Batch-send images; a failure is logged (never raised) so other attachments still go.
         The batch result feeds ``record_delivery`` so media-only turns report their real
-        outcome instead of FAILURE."""
+        outcome instead of FAILURE, and ``component_done`` for every component in the batch. A batch
+        succeeds when any one image did, so images whose delivery is tracked (``ids``) go one per
+        batch: an image is proven delivered only by its own result."""
+        if component_done is not None and len(images) > 1 and any(ids or ()):
+            for image, cid in zip(images, ids):
+                await self._send_image_batch(event, [image], metadata, human_delay, record_delivery,
+                                             ids=[cid], component_done=component_done)
+            return
         try:
             result = await self.send_multiple_images(
                 chat_id=event.source.chat_id, images=images, metadata=metadata, human_delay=human_delay)
         except Exception as batch_err:
             logger.warning("[%s] Error batching images: %s", self.name, batch_err, exc_info=True)
-            record_delivery(SendResult(success=False, error=str(batch_err)))
-            return
+            result = SendResult(success=False, error=str(batch_err))
         record_delivery(result)
+        _component_outcome(component_done, ids, result)
 
     async def send_final_ledgered(
         self, event: MessageEvent, session_key: str, text_content: str, metadata: dict[str, Any], *,
@@ -4376,8 +5071,10 @@ class BasePlatformAdapter(ABC):
             # the row unrecorded, the answer is withheld, the receipt is aborted as a definite
             # non-delivery, and the owner is told plainly — no unaccounted managed delivery.
             return await self._withhold_unrecorded_acp_answer(event, delivery_adapter, reply_to, metadata)
-        if obligation_id is not None:
-            await self._release_turn_marker(event)  # the ledger now owns the crash recovery
+        if obligation_id is not None and not getattr(event, "_inbound_settle_groups", None):
+            # The ledger now owns the crash recovery. A turn holding inbound records keeps its marker
+            # until its reply reads back delivered (_release_turn_marker, through the runner's boundary).
+            await self._release_turn_marker(event)
         result = await delivery_adapter._send_with_retry(
             chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=metadata)
         stop_reply_clock(delivery_adapter, event.source.chat_id, result)
@@ -4385,13 +5082,93 @@ class BasePlatformAdapter(ABC):
             await self._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
         return result, delivery_adapter
 
-    async def _release_turn_marker(self, event: MessageEvent) -> None:
-        """Clear the crash marker handed to this delivery lifecycle only once the final reply is ledgered or
-        nothing more is owed (no kill leaves a persisted reply with neither), then wake the drain. Idempotent."""
-        if (getattr(event, "_turn_marker_handoff", False) and getattr(event, "_gateway_active_turn_token", None)
-                and self.gateway_runner is not None):
-            await self.gateway_runner._clear_durable_active_turn(event)
-        getattr(event, "_gateway_marker_released", asyncio.Event()).set()
+    async def _release_turn_marker(self, event: MessageEvent, *, owed: bool = False,
+                                   final: Any = _NO_OUTCOME, session_key: Optional[str] = None) -> None:
+        """Clear the crash-recovery state the runner handed to this delivery lifecycle: the turn
+        marker (``_turn_marker_handoff``) and, for an owner message's turn, its inbound records
+        (``_inbound_settle_groups``, gateway/run_inbound.py, _settle_inbound_record). Those records and
+        that marker go only through the runner's settlement boundary (_settle_inbound): each group of
+        records once its own answer is proven, *final* for the group the final reply answers
+        (``_inbound_ledger_ref``: a ``delivery_ledger.InboundObligation`` that must read back delivered,
+        or an explicit end that owes nothing; None proves nothing), the group's own obligation for any
+        other. The marker goes only with every group; whatever is not proven stays on disk for the next
+        start, and this lifecycle only lets go of it. Without *final* (the delivery raised or was
+        cancelled) nothing is settled. A turn without inbound records clears its marker once the final is ledgered, delivered or
+        nothing more is owed; ``owed`` (its reply was neither ledgered nor delivered) keeps it.
+        Idempotent. The drain waiting on this release (``_gateway_marker_released``) is woken on every
+        exit."""
+        try:
+            groups = getattr(event, "_inbound_settle_groups", None)
+            if groups:
+                event._inbound_settle_groups = []
+                released = final is not _NO_OUTCOME
+                if released:
+                    from gateway.delivery_ledger import InboundObligation
+                    final_ref = getattr(event, "_inbound_ledger_ref", None)
+                    for answer_ref, record_ids in groups:
+                        if answer_ref is not None and answer_ref == final_ref:
+                            proof = final
+                        elif answer_ref is not None:
+                            proof = InboundObligation.to(session_key or self._event_session_key(event), answer_ref,
+                                                         event.source)
+                        else:
+                            proof = None  # no answer names these records: nothing can prove them answered
+                        released = bool(await self.gateway_runner._settle_inbound(record_ids, proof)) and released
+                if released and getattr(event, "_turn_marker_handoff", False) \
+                        and getattr(event, "_gateway_active_turn_token", None):
+                    await self.gateway_runner._clear_durable_active_turn(event)
+                else:
+                    owed = True
+            if owed:
+                for attr in ("_gateway_active_turn_session_key", "_gateway_active_turn_token"):
+                    with contextlib.suppress(AttributeError):
+                        delattr(event, attr)
+                return
+            if (getattr(event, "_turn_marker_handoff", False) and getattr(event, "_gateway_active_turn_token", None)
+                    and self.gateway_runner is not None):
+                await self.gateway_runner._clear_durable_active_turn(event)
+        finally:
+            getattr(event, "_gateway_marker_released", asyncio.Event()).set()
+
+    async def _final_reply_proof(self, event: MessageEvent, session_key: str, response: Any, *,
+                                 text_content: str = "", caption_delivered: bool = False,
+                                 sent: bool = False) -> Any:
+        """What settles the inbound records of the answer this turn's final reply gives
+        (``_inbound_ledger_ref``): for a reply, its obligation, whose stored components the boundary
+        reads back from the delivery ledger, every one of which must be delivered (``sent``: every
+        component was sent successfully here, the proof with the ledger off); for no reply, the
+        explicit end the turn declared (``_inbound_outcome``: nothing owed, or a stream whose reply's
+        components are stored, gateway/run_turn.py). None, which proves nothing, when the turn declared
+        neither."""
+        from gateway.delivery_ledger import InboundObligation
+        from gateway.run_inbound import INBOUND_NO_REPLY
+        answer_ref = getattr(event, "_inbound_ledger_ref", None)
+        if not response:
+            outcome = getattr(event, "_inbound_outcome", None)
+            if outcome == INBOUND_NO_REPLY:
+                return INBOUND_NO_REPLY
+            if outcome == "streamed" and answer_ref:  # the consumer confirmed it (gateway/run_turn.py)
+                return InboundObligation.to(session_key, answer_ref, event.source,
+                                            sent=bool(getattr(event, "_inbound_streamed_sent", False)))
+            return None
+        if not answer_ref:
+            return None
+        proof = InboundObligation.to(session_key, answer_ref, event.source, sent=sent)
+        if caption_delivered and text_content:
+            # The text rode a voice reply's caption, not a ledgered send: the caption's success is the
+            # delivery the ledger records for the text component.
+            from gateway.delivery_ledger import ledger_enabled, record_delivered
+            try:
+                if await asyncio.to_thread(ledger_enabled):
+                    await asyncio.to_thread(
+                        record_delivered, obligation_id=proof.reply_id(getattr(event, "_inbound_reply_kind", None)),
+                        session_key=session_key,
+                        platform=proof.platform, chat_id=event.source.chat_id,
+                        thread_id=getattr(event.source, "thread_id", None), content=text_content,
+                        adapter_profile=getattr(self, "_owner_profile", None))
+            except Exception:
+                logger.warning("[%s] Recording a captioned reply as delivered failed", self.name, exc_info=True)
+        return proof
 
     async def _send_final_text(
         self, event: MessageEvent, session_key: str, text_content: str, metadata: dict[str, Any],
@@ -4428,20 +5205,34 @@ class BasePlatformAdapter(ABC):
 
     async def _deliver_attachments(self, event: MessageEvent, extracted: _ExtractedResponse,
                                    metadata: dict[str, Any], *, anything_sent: bool,
-                                   record_delivery: Callable) -> None:
+                                   record_delivery: Callable, component_done: Optional[Callable] = None,
+                                   skip: frozenset = frozenset(), upload: Optional[Callable] = None) -> None:
         """Send extracted image URLs, MEDIA files and bare local files (human-paced),
         then fail loudly if a non-empty response produced nothing deliverable. Attachment
-        results feed ``record_delivery`` so the turn outcome reflects them."""
+        results feed ``record_delivery`` so the turn outcome reflects them, and ``component_done``
+        (component ids, success) per send when the reply's components are tracked. A component in
+        ``skip`` was already delivered and is not sent again. ``upload``: see
+        ``_deliver_media_attachments``."""
         human_delay = self._get_human_delay()
-        images, media_files, local_files = extracted.images, extracted.media_files, extracted.local_files
+        ids = extracted.component_ids() if component_done is not None else None
+
+        def owed(items: list, kind: str) -> list:
+            cids = ids[kind] if ids is not None else [None] * len(items)
+            return [(item, cid) for item, cid in zip(items, cids) if cid is None or cid not in skip]
+        images, media, files = (owed(extracted.images, "images"), owed(extracted.media_files, "media"),
+                                owed(extracted.local_files, "files"))
         if images:
             logger.info("[%s] Extracted %d image(s) to send as attachments", self.name, len(images))
-            await self._send_image_batch(event, images, metadata, human_delay, record_delivery)
+            await self._send_image_batch(event, [i for i, _c in images], metadata, human_delay, record_delivery,
+                                         ids=[c for _i, c in images], component_done=component_done)
         await self._deliver_media_attachments(
-            event, media_files, local_files,
+            event, [m for m, _c in media], [f for f, _c in files],
             force_document_attachments=extracted.force_document_attachments,
-            human_delay=human_delay, metadata=metadata, record_delivery=record_delivery)
-        if not (anything_sent or images or local_files or media_files) and extracted.pre_extract.strip():
+            human_delay=human_delay, metadata=metadata, record_delivery=record_delivery,
+            media_ids=[c for _m, c in media], file_ids=[c for _f, c in files], component_done=component_done,
+            upload=upload)
+        if not (anything_sent or extracted.images or extracted.local_files or extracted.media_files) \
+                and extracted.pre_extract.strip():
             logger.error("[%s] response_delivery_dropped: non-empty response "
                          "(%d chars) produced no delivered message or attachment "
                          "for %s (empty after extract, recovery yielded nothing).", self.name,
@@ -4459,20 +5250,46 @@ class BasePlatformAdapter(ABC):
             kwargs["stop_event"] = interrupt_event
         return asyncio.create_task(self._keep_typing(event.source.chat_id, **kwargs))
 
+    @classmethod
+    def extract_reply_parts(cls, response: str, *, session_key: str = "") -> "_ExtractedResponse":
+        """``_extract_response_content``'s split of a stored reply, for a later start that owes it
+        (gateway/run_startup.py): MEDIA tags, image URLs, residual directives, bare local paths, an
+        emptied response recovered as text. No history dedupe: nothing of this reply was delivered.
+        Every MEDIA file the reply declares stays one of its attachments, as the live final keeps it
+        (``_reply_media``): one that is gone or that the policy refuses is recorded ``missing`` or
+        ``blocked`` by its send (``_deliver_owed_attachments``), which keeps the reply owed.
+        The caller holds the routed profile's media scope."""
+        force_document = "[[as_document]]" in response
+        media_files, ambiguous = cls._owed_media(response, session_key)
+        images, text_content = cls.extract_images(cls._owed_text(response))
+        text_content = _strip_media_directives(text_content).strip()
+        local_files, text_content = cls.extract_local_files(text_content)
+        local_files = cls._reply_local_files(local_files, session_key)
+        if not (text_content or images or local_files or media_files):
+            text_content = _strip_media_directives(response).strip()
+        return _ExtractedResponse(
+            text_content=text_content, images=images, media_files=media_files, local_files=local_files,
+            force_document_attachments=force_document, pre_extract=response, ambiguous=ambiguous)
+
     async def _extract_response_content(self, response: str, event: MessageEvent, session_key: str,
-                                        *, is_ephemeral_response: bool) -> _ExtractedResponse:
+                                        *, is_ephemeral_response: bool, owed: bool = False) -> _ExtractedResponse:
         """Split a handler response into deliverable text + attachments. Order matters: MEDIA tags →
         image URLs → residual directives → bare local paths (skipped for ephemeral notices so config
         paths stay text; unknown-extension MEDIA tags survive for the bare-path detector). History
-        dedup is bare-path only, off-loop, fail-open. An emptied non-empty response is recovered."""
+        dedup is bare-path only, off-loop, fail-open. An emptied non-empty response is recovered.
+        ``owed``: an owner message's reply, which keeps every MEDIA file it declares (``_reply_media``)."""
         # Captured before extract_media strips it: images then go via send_document (no recompression).
         force_document = "[[as_document]]" in response
         pre_extract = response
         # The handler's routed profile scope is gone by now; Docker MEDIA translation and the
         # bare-path validator infer the sandbox from the ACTIVE profile (#109024).
         with self._media_delivery_scope(event.source):
-            media_files, response = self.extract_media(response)
-            media_files = self.filter_media_delivery_paths(media_files, session_key=session_key)
+            if owed:  # what it owes and what its text shows are one parse of its declarations
+                media_files, ambiguous = self._owed_media(response, session_key)
+                response = self._owed_text(response)
+            else:
+                media_files, response = self.extract_media(response)
+                media_files, ambiguous = self._reply_media(media_files, session_key, owed=False), frozenset()
             images, text_content = self.extract_images(response)
             # Strip any remaining internal directives from message body (fixes #1561). _strip_media_directives
             # shares MEDIA_TAG_CLEANUP_RE, so a MEDIA: tag with an unknown extension is intentionally left in
@@ -4483,7 +5300,7 @@ class BasePlatformAdapter(ABC):
             local_files = []
             if not is_ephemeral_response:
                 local_files, text_content = self.extract_local_files(text_content)
-                local_files = self.filter_local_delivery_paths(local_files, session_key=session_key)
+                local_files = self._reply_local_files(local_files, session_key)
         history = (await self._bounded_history_media_paths_for_session(session_key)
                    if local_files else None)
         if history:
@@ -4507,7 +5324,8 @@ class BasePlatformAdapter(ABC):
                 text_content = _recovered
         return _ExtractedResponse(
             text_content=text_content, images=images, media_files=media_files,
-            local_files=local_files, force_document_attachments=force_document, pre_extract=pre_extract)
+            local_files=local_files, force_document_attachments=force_document, pre_extract=pre_extract,
+            ambiguous=ambiguous)
 
     async def _fire_post_delivery_callback(self, session_key: str, interrupt_event: asyncio.Event) -> None:
         """Run the one-shot post-delivery callback (bounded, errors swallowed). The generation is
@@ -4545,11 +5363,14 @@ class BasePlatformAdapter(ABC):
         """Background task that actually processes the message."""
         delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
 
+        delivery_failed = False  # one component of the final reply (text, attachment, voice) was not delivered
+
         def _record_delivery(result):
-            nonlocal delivery_attempted, delivery_succeeded
+            nonlocal delivery_attempted, delivery_succeeded, delivery_failed
             if result is not None:
                 delivery_attempted = True
                 delivery_succeeded = delivery_succeeded or bool(getattr(result, "success", False))
+                delivery_failed = delivery_failed or not bool(getattr(result, "success", False))
         # Reuse the interrupt event handle_message() installed; new Event only if removed externally.
         interrupt_event = self._active_sessions.get(session_key) or asyncio.Event()
         self._active_sessions[session_key] = interrupt_event
@@ -4557,10 +5378,20 @@ class BasePlatformAdapter(ABC):
         _typing_metadata = typing_metadata_for_turn(  # fixed now: a later inbound must not move it
             self, event.source.chat_id, _reply_anchor_for_event(event), _thread_metadata)
         typing_task = self._start_typing_refresh(event, interrupt_event, _typing_metadata)
+        handler_returned = reply_owed = False  # reply_owed: a returned reply not yet ledgered or delivered
+        text_content, _tts_caption_delivered = "", False
+        # Every attachment of an owner message's reply was delivered: with ``sent``, the ledger-off proof.
+        # Set only by the attachment delivery of such a reply; nothing else reads it.
+        _attachments_ok = False
+        _withheld = False  # the reply's components could not be stored, so none of it was sent
+        from gateway.delivery_ledger import ReplyNotStored
         try:
+            # An owner message was stored on arrival and keeps its record while it waits in the queue,
+            # so a follow-up taken from it here is already durable.
             await self._run_processing_hook("on_processing_start", event)
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
             response = await self._message_handler(event)
+            handler_returned = True
             # A muted diagnostic wake ran for the session; its reply is not presented. The
             # policy read binds the routed profile; delivery itself stays in the launch scope.
             with self._media_delivery_scope(event.source):
@@ -4574,16 +5405,36 @@ class BasePlatformAdapter(ABC):
                 logger.info("[%s] Suppressing stale response for interrupted session %s", self.name,
                             session_key)
                 response = None
+                from gateway.run_inbound import INBOUND_NO_REPLY
+                event._inbound_outcome = INBOUND_NO_REPLY  # superseded by the message that interrupted it
             if not response:
                 logger.debug("[%s] Handler returned empty/None response for %s", self.name, event.source.chat_id)
             else:
+                reply_owed = True
+                # An owner message's reply: what it requires (text and every attachment it declares, before
+                # any existence or policy filtering) is stored before anything is sent, and a component an
+                # earlier send of it already delivered is not sent again.
+                _answer_ref = getattr(event, "_inbound_ledger_ref", None)
                 extracted = await self._extract_response_content(
-                    response, event, session_key, is_ephemeral_response=is_ephemeral_response)
+                    response, event, session_key, is_ephemeral_response=is_ephemeral_response,
+                    owed=bool(_answer_ref))
                 text_content, media_files = extracted.text_content, extracted.media_files
+                try:
+                    _owed_id, _held = await self._record_reply_components(
+                        event.source, session_key,
+                        None if self._final_unledgered(event, is_ephemeral_response) else _answer_ref, extracted,
+                        cut_short=bool(getattr(event, "_inbound_cut_short", False)),
+                        kind=getattr(event, "_inbound_reply_kind", None),
+                        answer_stored=bool(getattr(event, "_inbound_answer_stored", False)))
+                except ReplyNotStored:
+                    # Not a normal result: nothing of the reply is sent (no text, voice or attachment), and
+                    # its record and marker stay; the next start owes it from its transcript.
+                    _owed_id, _held, _withheld = None, [], True
+                _text_done = any(c.get("id") == "text" and c.get("state") == "delivered" for c in _held)
                 # Final content gets notify=True; typing metadata stays unmarked (thread-strict).
                 _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
                 _tts_paths, _tts_requested_path = [], None
-                if self._wants_auto_tts(
+                if not _withheld and self._wants_auto_tts(
                         event, session_key, interrupt_event, text_content, media_files):
                     _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(text_content)
                 # TTS plays before text; generated files are removed afterwards.
@@ -4611,15 +5462,32 @@ class BasePlatformAdapter(ABC):
                 if text_content or extracted.images or extracted.media_files or extracted.local_files \
                         or _tts_paths or _tts_caption_delivered:
                     self.pause_typing_for_chat(event.source.chat_id)
-                if text_content and not _tts_caption_delivered:
+                if text_content and not _tts_caption_delivered and not _text_done and not _withheld:
                     await self._send_final_text(
                         event, session_key, text_content, _final_thread_metadata,
                         is_ephemeral_response, _ephemeral_ttl, _record_delivery)
-                await self._deliver_attachments(
-                    event, extracted, _final_thread_metadata,
-                    anything_sent=delivery_attempted or _tts_caption_delivered,
-                    record_delivery=_record_delivery)
-            await self._release_turn_marker(event)
+                if _withheld:
+                    pass
+                elif _answer_ref:
+                    _attachments_ok = await self._deliver_owed_attachments(
+                        event, extracted, _final_thread_metadata, obligation_id=_owed_id, held=_held,
+                        session_key=session_key, record_delivery=_record_delivery,
+                        anything_sent=delivery_attempted or _tts_caption_delivered or _text_done)
+                else:
+                    await self._deliver_attachments(
+                        event, extracted, _final_thread_metadata,
+                        anything_sent=delivery_attempted or _tts_caption_delivered,
+                        record_delivery=_record_delivery)
+            # An owner message's records and marker go only once its reply is proven delivered: every
+            # component it requires reads back delivered (_release_turn_marker, through the runner's
+            # boundary). Another turn's marker goes once a send succeeded or nothing was sent; a reply
+            # whose every send failed with no ledger row keeps it for the next start.
+            _final = await self._final_reply_proof(
+                event, session_key, response, text_content=text_content if response else "",
+                caption_delivered=bool(response) and _tts_caption_delivered,
+                sent=delivery_attempted and not delivery_failed and _attachments_ok)
+            reply_owed = reply_owed and (_withheld or (delivery_attempted and not delivery_succeeded))
+            await self._release_turn_marker(event, owed=reply_owed, final=_final, session_key=session_key)
             processing_ok = delivery_succeeded if delivery_attempted else not bool(response)
             # Clean up the per-turn streaming-TTS flag.
             self._streaming_tts_completed_turns.discard(self._streaming_tts_turn_key(
@@ -4655,8 +5523,14 @@ class BasePlatformAdapter(ABC):
             if isinstance(e, (SystemExit, KeyboardInterrupt)) and not isinstance(e, _outage):  # rest contained
                 raise
         finally:
-            await self._release_turn_marker(event)
+            self._settle_unclaimed_inbound(event, ended=handler_returned)
+            # Still handed over here, the reply was not proven delivered: the delivery raised or was
+            # cancelled after the handler returned, or the handler raised or was cancelled after its turn
+            # had answered (it handed its records over). Both stay for the next start.
+            await self._release_turn_marker(event, owed=reply_owed)
             event._turn_marker_handoff = False  # a later run of this object clears its own marker
+            event._inbound_ledger_ref = event._inbound_outcome = event._inbound_reply_kind = None
+            event._inbound_streamed_sent = event._inbound_cut_short = event._inbound_answer_stored = False
             # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it alive.
             await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_typing_metadata)
             await self._fire_post_delivery_callback(session_key, interrupt_event)

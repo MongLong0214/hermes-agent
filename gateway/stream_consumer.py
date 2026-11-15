@@ -1036,3 +1036,11 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         """
         return _strip_trailing_silence_marker(
             strip_image_tags_for_display(_BasePlatformAdapter.strip_media_directives_for_display(text)))
+
+    def show_owner_reply_text(self) -> None:
+        """This consumer streams an owner message's reply (gateway/run_turn.py): it is shown without the
+        spans of the one parse its attachments come from, as the reply's other lanes show it
+        (``_owed_display_text``), image tags and a closing silence marker hidden as for every reply.
+        Every other reply keeps ``_clean_for_display``."""
+        owed = _BasePlatformAdapter._owed_display_text
+        self._clean_for_display = lambda text: _strip_trailing_silence_marker(strip_image_tags_for_display(owed(text)))

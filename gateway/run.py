@@ -2768,12 +2768,16 @@ def _is_control_interrupt_message(message: Optional[str]) -> bool:
     return " ".join(str(message).strip().split()).lower() in _CONTROL_INTERRUPT_MESSAGES
 
 
-def _strip_response_attachments_for_direct_send(response: str, adapter) -> str:
+def _strip_response_attachments_for_direct_send(response: str, adapter, *, owner_reply: bool = False) -> str:
     """Return the visible text portion of a response before direct send().
     Explicit ``MEDIA:`` attachments and the image tags ``extract_images`` attaches are stripped, because
     the post-stream uploader delivers both; bare local paths stay visible (it ignores them, #20834). No
     broad regex after ``extract_media()``: it deliberately preserves protected code spans and unvalidated tags.
+    An owner message's reply (*owner_reply*) is shown as its other lanes show it: without the spans of the
+    one parse its attachments come from (``BasePlatformAdapter._owed_text``).
     """
+    if owner_reply:
+        return BasePlatformAdapter._owed_text(response).strip()
     _, cleaned = BasePlatformAdapter.extract_images(adapter.extract_media(response)[1])
     return cleaned.replace("[[audio_as_voice]]", "").replace("[[as_document]]", "").strip()
 

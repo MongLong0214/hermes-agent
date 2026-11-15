@@ -184,6 +184,24 @@ def _same_as_stored(
     return False
 
 
+def _write_completed_mark(conn, session_id, row, msg, serialize_message_fn, decode_row_fn) -> bool:
+    """The turn finalizer marked the closing reply it filled into this row as the turn's completed answer
+    (``TURN_COMPLETED_METADATA_KEY``, agent/turn_finalizer.py): merge that one key into the row's display
+    metadata, which is otherwise a same-process metadata column this repair leaves alone. Nothing else in
+    the row's metadata changes. True when the row was updated."""
+    from agent.message_metadata import TURN_COMPLETED_METADATA_KEY
+    live = msg.get("display_metadata")
+    if not (isinstance(live, dict) and live.get(TURN_COMPLETED_METADATA_KEY) is True):
+        return False
+    stored = decode_row_fn(row).get("display_metadata") or {}
+    if stored.get(TURN_COMPLETED_METADATA_KEY) is True:
+        return False
+    merged = {**stored, TURN_COMPLETED_METADATA_KEY: True}
+    encoded = serialize_message_fn({**msg, "display_metadata": merged}, float(row["timestamp"]))["display_metadata"]
+    return conn.execute("UPDATE messages SET display_metadata = ? WHERE id = ? AND session_id = ? AND active = 1",
+                        (encoded, int(row["id"]), session_id)).rowcount > 0
+
+
 def resolve_and_repair_transcript_batch(
     conn: sqlite3.Connection,
     session_id: str,
@@ -283,6 +301,10 @@ def resolve_and_repair_transcript_batch(
                 decoded = decode_row_fn(final_row)
                 canonical = {c: decoded[c] for c in missing if c in decoded}
                 canonical[_METADATA_ONLY] = True
+        if role == "assistant" and _write_completed_mark(conn, session_id, final_row, msg, serialize_message_fn,
+                                                         decode_row_fn):
+            final_row = conn.execute(
+                "SELECT * FROM messages WHERE id = ? AND session_id = ?", (target_id, session_id)).fetchone()
         msg["timestamp"] = final_row["timestamp"]
         # A row-addressed rewrite keeps the row's identity: the stored uid wins over whatever the live dict
         # carried (a restored dict without one, or a dict stamped before a rolled-back insert).

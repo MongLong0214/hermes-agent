@@ -470,6 +470,8 @@ class GatewayTurnPersistenceMixin:
         from gateway.response_filters import persisted_user_metadata_for_event
         display_metadata = {**({"gateway_input_owner": prepared.persistence_owner} if prepared.persistence_owner else {}),
                             **persisted_user_metadata_for_event(event)}
+        from gateway.run_turn import _inbound_row_metadata
+        display_metadata.update(_inbound_row_metadata(event))  # the inbound record this row answers for
         if display_metadata:
             _user_entry["display_metadata"] = display_metadata
         if getattr(event, "message_id", None):
@@ -660,12 +662,15 @@ class GatewayTurnPersistenceMixin:
     ):
         """Final delivery decisions: intentional silence, voice reply, streamed-turn media/footer.
         Returns the text for the adapter to send, or ``None`` when already delivered."""
+        from gateway.run_turn import _inbound_owes_nothing, _owes_tracked_reply
         if diagnostic_wake_muted(event):
+            _inbound_owes_nothing(event)
             return None
         # Intentional silence is a delivery decision: the [SILENT] turn stays persisted (alternation).
         if _intentional_silence:
             logger.info("Suppressing intentional silence marker for session %s", session_entry.session_id)
             response = ""
+            _inbound_owes_nothing(event)
 
         adapter = self._delivery_adapter_for(source)
         # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio.
@@ -680,9 +685,21 @@ class GatewayTurnPersistenceMixin:
         # Streamed responses still need MEDIA: files delivered (chunks carry the tags verbatim). Never
         # skip when the agent failed: the error text is new content streaming didn't show.
         if agent_result.get("already_sent") and not agent_result.get("failed"):
+            # An owner message's streamed reply: its components (the streamed text, and each MEDIA: file
+            # still to upload) are stored before the uploads, which are recorded one by one, so its
+            # records go only once all of them read back delivered (gateway/run_inbound.py).
+            _owed = None
+            if response and _owes_tracked_reply(adapter, getattr(event, "_inbound_answer_ref", None)):
+                _owed = await adapter.owe_explicit_reply(
+                    source, session_key, event._inbound_answer_ref, str(response), str(response),
+                    attachments=not agent_result.get("media_already_delivered"))
             # The queued-follow-up lane uploads this response's attachments itself; re-scanning here
             # would upload every file a second time.
-            if response and adapter and not agent_result.get("media_already_delivered"):
+            if _owed is not None:
+                event._inbound_streamed_sent = await _owed.finish(
+                    text_delivered=True, metadata=self._thread_metadata_for_source(
+                        source, self._reply_anchor_for_event(event)))
+            elif response and adapter and not agent_result.get("media_already_delivered"):
                 await self._deliver_media_from_response(response, event, adapter)
             # Streaming delivered the body, but the footer was held back (`not already_sent` gate).
             if _footer_line and adapter and not _intentional_silence:
@@ -694,6 +711,10 @@ class GatewayTurnPersistenceMixin:
             # /loop and /goal hooks that read the return value.
             with suppress(Exception):
                 event._streamed_final_response = str(response or "")
+            if _owed is not None:
+                # The adapter's final settles the records from the stored components (platforms/base.py,
+                # _final_reply_proof): the text the consumer confirmed, and each upload's outcome.
+                event._inbound_outcome = "streamed"
             return None
 
         return response
@@ -710,6 +731,14 @@ class GatewayTurnPersistenceMixin:
     async def _hmwa_agent_error_reply(self, e, event, source, session_entry, session_key, prepared):
         """``except Exception`` body of the agent turn: stop typing, log, persist the inbound user
         turn once, and build the sanitized user-facing error reply."""
+        from gateway.run_turn import _inbound_reply_kind
+        if getattr(e, "_inbound_answer_ref", None) is not None:
+            # A queued chain raised past an answer it had already sent: the notice is owed under the
+            # follow-up it failed on ("" when that follow-up has no record: owed under none).
+            event._inbound_answer_ref = e._inbound_answer_ref or None
+        # This reply is a notice, never the run's answer. When the run had already produced that answer
+        # (``_inbound_answer_stored``), the notice does not end the message: the answer is still owed.
+        event._inbound_reply_kind = _inbound_reply_kind(None)
         # Retain Slack thread/workspace routing so a failed turn cannot leave its status visible.
         await self._hmwa_stop_typing_for_turn(event, source)
         logger.exception("Agent error in session %s", session_key)

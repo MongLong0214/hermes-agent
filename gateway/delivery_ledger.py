@@ -7,11 +7,14 @@ only on SendResult.success | mark_failed() 'failed' on a definitive rejection. C
 = crashed mid-await, platform MAY have it, redeliver WITH a visible recovered marker; failed =
 rejected once, restart is a retry boundary, also marked; delivered = prune. Attempts are capped
 and stale rows expire, both -> 'abandoned' (kept briefly, then pruned). Everything is
-best-effort: ledger failures must never block a send; callers wrap every call in try/except.
+best-effort: ledger failures must never block a send; callers wrap every call in try/except. The
+one exception is an owner message's reply: it is sent only once what it requires is stored
+(record_components, ReplyNotStored), and its delivery is decided by inbound_completion.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
@@ -225,6 +228,29 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         add_column_if_missing(conn, "delivery_obligations", "acp_notice_event_id", "acp_notice_event_id TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS delivery_obligations_acp_notice_event "
                  "ON delivery_obligations(acp_notice_event_id) WHERE acp_notice_event_id IS NOT NULL")
+    if "reactivations" not in columns:
+        # How often a later start gave an owner message's reply another send after its retry budget was
+        # spent (reactivate_expired); bounded by MAX_REACTIVATIONS, reset by resume_parked.
+        add_column_if_missing(conn, "delivery_obligations", "reactivations",
+                              "reactivations INTEGER NOT NULL DEFAULT 0")
+    # The components an owner message's reply requires (record_components): its text, whose delivery is
+    # the delivery_obligations row of the same id (mirrored here), and each attachment, which no row
+    # carries. A reply is delivered only when every one of them is (inbound_completion).
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS delivery_components (
+            obligation_id TEXT NOT NULL,
+            component_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            state TEXT NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (obligation_id, component_id)
+        )"""
+    )
+    if "redeliveries" not in {row[1] for row in conn.execute("PRAGMA table_info(delivery_components)")}:
+        # How many later starts tried an undelivered attachment again (claim_attachment_redelivery).
+        add_column_if_missing(conn, "delivery_components", "redeliveries",
+                              "redeliveries INTEGER NOT NULL DEFAULT 0")
 
 
 def _transaction():
@@ -286,14 +312,372 @@ def compute_obligation_id(session_key: str, message_ref: str, content: str) -> s
     return hashlib.sha256(f"{session_key}|{message_ref}|{content}".encode("utf-8", "replace")).hexdigest()[:24]
 
 
+def inbound_answer_ref(recovery_id: str, run: Any = 0) -> str:
+    """The ledger reference of the answer one run of an inbound record's message gave: the record id,
+    with the run's ordinal when the message ran again after a restart. The ordinal is written into the
+    record before the run is admitted (gateway/run_startup.py, _allocate_inbound_run) and stamped on the
+    run's user row (``inbound_run``), so it is the same at delivery and at a later recovery, and a
+    rerun's reply never takes over the obligation an earlier run's reply still holds."""
+    return f"{recovery_id}#{run}" if isinstance(run, int) and run > 0 else str(recovery_id)
+
+
+# What a reply is to the owner message it goes to (``REPLY`` on each of its stored components). An answer
+# is the run's answer. A notice is what a run sends instead of one (an error or interruption notice): it has
+# an obligation of its own, so it never stands in for the answer of the same message and run. A notice
+# *terminates* the message when the run that sent it ended (delivered, the message owes nothing more); one
+# whose run a restart cut short (``CUT_SHORT``) is *superseded*: the message stays owed until the answer
+# its transcript holds, or a rerun's reply, is delivered, and the notice's obligation is kept as history.
+REPLY = "reply"
+REPLY_ANSWER = "answer"
+REPLY_NOTICE = "notice"
+
+
+def inbound_obligation_id(session_key: str, answer_ref: str, *, platform: str, chat_id: Any,
+                          thread_id: Any, kind: str = REPLY_ANSWER) -> str:
+    """Id of the reply owed to the owner message whose inbound record (gateway/shutdown_flush.py) and
+    run *answer_ref* names (``inbound_answer_ref``): that, where the reply goes and what it is (*kind*:
+    the answer, or a notice sent instead of it), never the reply's text. Normal delivery (platforms/
+    base.py, _record_delivery_obligation) and startup recovery of an answered record (gateway/
+    run_startup.py, _owe_stored_answer) agree on it even when the delivered text is not the transcript's
+    (a runtime footer added at delivery), and two records answered alike stay two."""
+    ref = f"inbound:{answer_ref}|{platform}|{chat_id}|{thread_id or ''}"
+    return compute_obligation_id(session_key, ref if kind == REPLY_ANSWER else f"{ref}|{kind}", "")
+
+
+@dataclasses.dataclass(frozen=True)
+class InboundObligation:
+    """What one run of one owner message owes one destination: its answer, or a notice the run sent
+    instead (each under its own ``inbound_obligation_id``). The settlement boundary (gateway/
+    run_inbound.py, _settle_inbound_records) and startup recovery read both through one decision,
+    ``inbound_completion``. ``sent``: every component of the reply was sent successfully here, the only
+    proof there is with the ledger off."""
+    session_key: str
+    answer_ref: str
+    platform: str
+    chat_id: Any
+    thread_id: Any = None
+    sent: bool = False
+
+    @classmethod
+    def to(cls, session_key: str, answer_ref: str, source: Any, **outcome: Any) -> "InboundObligation":
+        return cls(session_key, str(answer_ref), str(getattr(source.platform, "value", source.platform)),
+                   source.chat_id, getattr(source, "thread_id", None), **outcome)
+
+    def reply_id(self, kind: Optional[str] = REPLY_ANSWER) -> str:
+        """The obligation id of this run's reply of *kind* (``REPLY_ANSWER`` or ``REPLY_NOTICE``)."""
+        return inbound_obligation_id(self.session_key, self.answer_ref, platform=self.platform,
+                                     chat_id=self.chat_id, thread_id=self.thread_id, kind=kind or REPLY_ANSWER)
+
+    @property
+    def obligation_id(self) -> str:
+        """The answer's obligation id."""
+        return self.reply_id(REPLY_ANSWER)
+
+
+def obligation_state(obligation_id: str) -> Optional[str]:
+    """The obligation's state read back from the ledger (``pending``, ``attempting``, ``failed``,
+    ``delivered``, ``abandoned``), or None when there is no such row. Raises when the ledger cannot be
+    read: a failed read is never "no row"."""
+    with _DB_LOCK, _transaction() as conn:
+        row = conn.execute("SELECT state FROM delivery_obligations WHERE obligation_id=?",
+                           (obligation_id,)).fetchone()
+    return None if row is None else str(row[0])
+
+
+# A component's states: ``pending`` (not sent yet), ``failed`` (a send was refused), ``missing`` (its file was
+# gone when a send was due), ``blocked`` (the media delivery policy refused its file when a send was due; it is
+# never uploaded), ``delivered``. Only ``delivered`` is ever final: the check before each send (platforms/base.py,
+# attachment_verdict) can move a component between the others.
+COMPONENT_DELIVERED = "delivered"
+COMPONENT_MISSING = "missing"
+COMPONENT_BLOCKED = "blocked"
+# Payload flag of every component of a reply sent by a run that did not end its message (a restart cut it
+# short and its record stays for the next process): such a reply never settles the message by itself
+# (inbound_completion). A notice of such a run is superseded; an answer is provisional until the next start
+# finds the run's completed answer in its transcript (confirm_answer).
+CUT_SHORT = "run_cut_short"
+# Payload flag of a notice sent by a run that had already produced its answer (the agent stores it in the
+# transcript) before the turn failed: that notice is superseded too, never completion evidence for the
+# stored answer, which stays owed under the answer's own obligation.
+ANSWER_STORED = "answer_stored"
+
+# The answers of inbound_completion, the one decision on whether an owner message's reply is delivered.
+COMPLETE = "complete"    # every component of the reply delivered: the record and marker may go
+OWED = "owed"            # stored and not yet delivered: a component pending or refused, within its retries
+MISSING = "missing"      # a required attachment's source is gone: blocks completion and deletion
+BLOCKED = "blocked"      # the media policy refuses a required attachment: never uploaded; blocks completion, deletion
+EXPIRED = "expired"      # the text's retry budget is spent (abandoned, attempts cap, stale) undelivered
+OPEN = "open"            # only a reply of a run a restart cut short: the transcript decides what is owed
+UNTRACKED = "untracked"  # a text row without components (written before components were): never complete
+# How many later starts may each give an expired reply's text one more send (reactivate_expired), and each
+# undelivered attachment of a reply one more try (claim_attachment_redelivery). Past it the part is *parked*
+# (``parked_parts``): no restart tries it again, it still blocks completion, and its record stays, until an
+# operator resumes it (``resume_parked``, ``hermes gateway deliveries resume``), which gives it another
+# MAX_REACTIVATIONS starts.
+MAX_REACTIVATIONS = 3
+
+
+def _components_unlocked(conn, obligation_id: str) -> List[Dict[str, Any]]:
+    import json as _json
+    rows = conn.execute(
+        """SELECT component_id, kind, payload, state FROM delivery_components
+           WHERE obligation_id=? ORDER BY rowid""", (obligation_id,)).fetchall()
+    return [{**_json.loads(payload), "id": cid, "kind": kind, "state": state} for cid, kind, payload, state in rows]
+
+
+def record_components(obligation_id: str, components: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Store what the reply under *obligation_id* requires, before any of it is sent: each component
+    (``id`` stable within the reply, ``kind`` text / image / media / file, and what its send needs: the
+    text, the image URL, the file path), state ``pending``. Insert-only: once a reply's components are
+    stored they are what the obligation requires, and a later call stores nothing. A text component
+    starts ``delivered`` when the text row of the same id already is. Returns the components the
+    obligation holds, with their states. Raises when the ledger cannot be written."""
+    import json as _json
+    now = time.time()
+    with _DB_LOCK, _transaction() as conn:
+        held = _components_unlocked(conn, obligation_id)
+        if held or not components:
+            return held
+        text_delivered = conn.execute(
+            "SELECT 1 FROM delivery_obligations WHERE obligation_id=? AND state='delivered'",
+            (obligation_id,)).fetchone() is not None
+        for part in components:
+            payload = {k: v for k, v in part.items() if k not in ("id", "kind", "state")}
+            conn.execute(
+                """INSERT INTO delivery_components (obligation_id, component_id, kind, payload, state, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (obligation_id, str(part["id"]), str(part["kind"]), _json.dumps(payload, sort_keys=True),
+                 COMPONENT_DELIVERED if part["kind"] == "text" and text_delivered else "pending", now))
+        return _components_unlocked(conn, obligation_id)
+
+
+class ReplyNotStored(RuntimeError):
+    """What an owner message's reply requires could not be stored (``record_components`` failed). Nothing
+    of the reply may then be sent: an untracked send can neither prove the reply delivered nor stop a
+    later start sending it again. The message's record and the reply's source (its transcript) stay."""
+
+
+def claim_attachment_redelivery(obligation_id: str) -> "tuple[List[Dict[str, Any]], List[Dict[str, Any]]]":
+    """A later start's try at the attachments the reply under *obligation_id* still owes (pending, refused
+    or ``missing``): each gets at most ``MAX_REACTIVATIONS`` such tries, the same bound as an expired
+    text's reactivation, counted here before the try. Returns ``(claimed, parked)``: the components to try
+    now, and those whose tries are spent; a parked one keeps its state (it still blocks completion, and
+    the record stays) and is not tried again until it is resumed (``resume_parked``). Raises when the
+    ledger cannot be written."""
+    with _DB_LOCK, _transaction() as conn:
+        rows = conn.execute(
+            """SELECT component_id, redeliveries FROM delivery_components
+               WHERE obligation_id=? AND kind != 'text' AND state != ?""",
+            (obligation_id, COMPONENT_DELIVERED)).fetchall()
+        claimed = {cid for cid, tries in rows if int(tries or 0) < MAX_REACTIVATIONS}
+        for cid in claimed:
+            conn.execute("""UPDATE delivery_components SET redeliveries=redeliveries+1
+                            WHERE obligation_id=? AND component_id=?""", (obligation_id, cid))
+        owed = {cid for cid, _tries in rows}
+        parts = _components_unlocked(conn, obligation_id)
+    return ([p for p in parts if p["id"] in claimed], [p for p in parts if p["id"] in owed - claimed])
+
+
+def parked_parts(obligation_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """The parts of owner-message replies whose bounded retries are spent undelivered (of *obligation_ids*,
+    or all): a text row reactivated ``MAX_REACTIVATIONS`` times (never one whose chat refused it for good),
+    and an attachment tried by as many later starts. Each is ``{obligation_id, id, kind, state, tries}``
+    plus the attachment's path or URL. Raises when the ledger cannot be read."""
+    import json as _json
+    scope = "" if obligation_ids is None else "AND obligation_id IN (SELECT value FROM json_each(?))"
+    args = () if obligation_ids is None else (_json.dumps(list(obligation_ids)),)
+    with _DB_LOCK, _transaction() as conn:
+        texts = conn.execute(
+            f"""SELECT obligation_id, state, reactivations, last_error FROM delivery_obligations
+                WHERE state != 'delivered' AND acp_update_id IS NULL AND reactivations >= ? {scope}
+                ORDER BY obligation_id""", (MAX_REACTIVATIONS, *args)).fetchall()
+        files = conn.execute(
+            f"""SELECT obligation_id, component_id, kind, payload, state, redeliveries FROM delivery_components
+                WHERE kind != 'text' AND state != ? AND redeliveries >= ? {scope}
+                ORDER BY obligation_id, rowid""", (COMPONENT_DELIVERED, MAX_REACTIVATIONS, *args)).fetchall()
+    parked = [{"obligation_id": oid, "id": "text", "kind": "text", "state": state, "tries": tries}
+              for oid, state, tries, error in texts if not classify_dead_error(str(error or ""))]
+    for oid, cid, kind, payload, state, tries in files:
+        target = _json.loads(payload)
+        parked.append({"obligation_id": oid, "id": cid, "kind": kind, "state": state, "tries": tries,
+                       "path": target.get("path") or target.get("url")})
+    return parked
+
+
+def resume_parked(obligation_ids: Optional[List[str]] = None) -> int:
+    """An operator's resume of the parked parts (``parked_parts``) of *obligation_ids*, or of all: each
+    gets one more bounded cycle, ``MAX_REACTIVATIONS`` later starts, as when it was first owed. Nothing
+    is sent here; the next start (or a reconnect's re-admission) tries them. Returns how many parts were
+    resumed. Raises when the ledger cannot be written."""
+    import json as _json
+    scope = "" if obligation_ids is None else "AND obligation_id IN (SELECT value FROM json_each(?))"
+    args = () if obligation_ids is None else (_json.dumps(list(obligation_ids)),)
+    with _DB_LOCK, _transaction() as conn:
+        texts = conn.execute(
+            f"""UPDATE delivery_obligations SET reactivations=0
+                WHERE state != 'delivered' AND acp_update_id IS NULL AND reactivations >= ? {scope}""",
+            (MAX_REACTIVATIONS, *args)).rowcount
+        files = conn.execute(
+            f"""UPDATE delivery_components SET redeliveries=0
+                WHERE kind != 'text' AND state != ? AND redeliveries >= ? {scope}""",
+            (COMPONENT_DELIVERED, MAX_REACTIVATIONS, *args)).rowcount
+    return texts + files
+
+
+def obligation_components(obligation_id: str) -> List[Dict[str, Any]]:
+    """The components stored for *obligation_id* (``record_components``) with their states; ``[]`` when
+    none were. Raises when the ledger cannot be read."""
+    with _DB_LOCK, _transaction() as conn:
+        return _components_unlocked(conn, obligation_id)
+
+
+def mark_components(obligation_id: str, outcomes: Dict[str, str]) -> List[str]:
+    """Record attachment outcomes (component id -> ``delivered`` / ``failed`` / ``missing`` / ``blocked``). A
+    delivered component stays delivered, and the text component follows its row (``_update_state``), so
+    neither is written here. Returns the ids whose state changed."""
+    changed: List[str] = []
+    now = time.time()
+    with _DB_LOCK, _transaction() as conn:
+        for component_id, state in outcomes.items():
+            cursor = conn.execute(
+                """UPDATE delivery_components SET state=?, updated_at=?
+                   WHERE obligation_id=? AND component_id=? AND kind != 'text' AND state NOT IN (?, ?)""",
+                (state, now, obligation_id, component_id, COMPONENT_DELIVERED, state))
+            if cursor.rowcount:
+                changed.append(component_id)
+    return changed
+
+
+def _retry_spent(attempts: Any, created_at: Any, now: float) -> bool:
+    """A row's redelivery budget is spent: the attempts cap, or the stale cutoff. The sweeps abandon such a
+    row; for an owner message's reply that is not the end (inbound_completion, reactivate_expired)."""
+    return int(attempts or 0) >= MAX_ATTEMPTS or (now - float(created_at or 0.0)) > STALE_AFTER_SECONDS
+
+
+def _text_expired_unlocked(conn, obligation_id: str, now: float) -> bool:
+    row = conn.execute("SELECT state, attempts, created_at FROM delivery_obligations WHERE obligation_id=?",
+                       (obligation_id,)).fetchone()
+    return row is not None and (row[0] == "abandoned" or (row[0] != "delivered" and _retry_spent(row[1], row[2], now)))
+
+
+def inbound_completion(obligation: InboundObligation, *, now: Optional[float] = None
+                       ) -> "tuple[Optional[str], Optional[str]]":
+    """The one decision on an owner message's reply, for one run and destination: ``(state, id)``, where
+    *id* is the obligation the reply was decided on, its answer's when one is stored, else its notice's.
+    Every caller reads it: the settlement boundary (gateway/run_inbound.py, _inbound_release_proven),
+    which releases only on ``COMPLETE``, and startup recovery (gateway/run_startup.py, _owe_stored_answer).
+
+    It weighs what the reply is (``REPLY``), what each component's state is, and the text's retry state:
+    ``OPEN`` when the reply was sent by a run a restart cut short (``CUT_SHORT``: a superseded notice or a
+    provisional answer, never completion by itself), or is a notice sent after the run had stored its
+    answer (``ANSWER_STORED``: superseded by that answer); ``COMPLETE`` when every component is delivered
+    (an answer, or with no answer stored a notice that terminated the message); else ``EXPIRED`` when the
+    undelivered text's retry budget is spent, ``BLOCKED`` when the media policy refused an attachment,
+    ``MISSING`` when an attachment's source is gone, ``OWED`` otherwise. ``UNTRACKED`` for a text row
+    without components, ``(None, None)`` for nothing. Raises when the ledger cannot be read: a failed read
+    is never an answer."""
+    now = time.time() if now is None else now
+    with _DB_LOCK, _transaction() as conn:
+        for reply_id in (obligation.reply_id(REPLY_ANSWER), obligation.reply_id(REPLY_NOTICE)):
+            parts = _components_unlocked(conn, reply_id)
+            if parts:
+                break
+        else:
+            answer_id = obligation.reply_id(REPLY_ANSWER)
+            row = conn.execute("SELECT 1 FROM delivery_obligations WHERE obligation_id=?", (answer_id,)).fetchone()
+            return (UNTRACKED, answer_id) if row is not None else (None, None)
+        if any(part.get(CUT_SHORT) or (part.get(REPLY) == REPLY_NOTICE and part.get(ANSWER_STORED))
+               for part in parts):
+            return OPEN, reply_id
+        owed = [part for part in parts if part["state"] != COMPONENT_DELIVERED]
+        if not owed:
+            return COMPLETE, reply_id
+        if any(part["kind"] == "text" for part in owed) and _text_expired_unlocked(conn, reply_id, now):
+            return EXPIRED, reply_id
+        if any(part["state"] == COMPONENT_BLOCKED for part in owed):
+            return BLOCKED, reply_id
+        if any(part["state"] == COMPONENT_MISSING for part in owed):
+            return MISSING, reply_id
+        return OWED, reply_id
+
+
+def confirm_answer(obligation_id: str) -> None:
+    """The transcript holds the completed answer of the run whose provisional answer (a reply a restart
+    cut short, ``CUT_SHORT``) is stored under *obligation_id*: that reply carried it, so it is the run's
+    answer from now on and settles the message once delivered. A notice is never confirmed."""
+    import json as _json
+    with _DB_LOCK, _transaction() as conn:
+        for part in _components_unlocked(conn, obligation_id):
+            if part.get(CUT_SHORT) and part.get(REPLY, REPLY_ANSWER) == REPLY_ANSWER:
+                payload = {k: v for k, v in part.items() if k not in ("id", "kind", "state", CUT_SHORT)}
+                conn.execute("UPDATE delivery_components SET payload=? WHERE obligation_id=? AND component_id=?",
+                             (_json.dumps(payload, sort_keys=True), obligation_id, part["id"]))
+
+
+def reactivate_expired(obligation_id: str, *, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """Bounded reactivation of an owner message's reply whose text spent its retry budget undelivered
+    (``EXPIRED``): called by a later start, the signal that the fault may have cleared, while the message's
+    record still owes the reply. The row is claimed for exactly one send by this process (``attempting``,
+    attempts + 1, the duplicate marker, its owner stamped, so this process never claims it again) and its
+    ``reactivations`` count goes up; the caller sends it like a boot claim. Never for a row that is not
+    expired, belongs to a managed /acp answer, is held by a live process, whose target refused it for good
+    (a dead chat: send-forbidden), or that was reactivated ``MAX_REACTIVATIONS`` times already (parked
+    until ``resume_parked``): those stay as they are, with the record. Returns the claimed row, or None."""
+    now = time.time() if now is None else now
+    pid, started = _owner_stamp()
+    with _DB_LOCK, _transaction() as conn:
+        row = conn.execute(
+            """SELECT session_key, platform, chat_id, thread_id, content, state, attempts, created_at,
+                      owner_pid, owner_started_at, adapter_profile, last_error, reactivations
+               FROM delivery_obligations WHERE obligation_id=? AND acp_update_id IS NULL""",
+            (obligation_id,)).fetchone()
+        if row is None or not _text_expired_unlocked(conn, obligation_id, now):
+            return None
+        (session_key, platform, chat_id, thread_id, content, state, attempts, _created, owner_pid, owner_started,
+         profile, last_error, reactivations) = row
+        if (int(reactivations or 0) >= MAX_REACTIVATIONS or classify_dead_error(str(last_error or ""))
+                or (state != "abandoned" and _owner_alive(owner_pid, owner_started))):
+            return None
+        cursor = conn.execute(
+            """UPDATE delivery_obligations
+               SET state='attempting', attempts=attempts+1, updated_at=?, owner_pid=?, owner_started_at=?,
+                   adapter_profile=COALESCE(adapter_profile, 'default'), last_error=NULL,
+                   reactivations=reactivations+1
+               WHERE obligation_id=? AND state=? AND attempts=?""",
+            (now, pid, started, obligation_id, state, attempts))
+        if not cursor.rowcount:
+            return None
+    logger.warning("delivery obligation %s to %s:%s spent its retry budget undelivered; reactivated for one more "
+                   "send (%d of %d)", obligation_id, platform, chat_id, int(reactivations or 0) + 1, MAX_REACTIVATIONS)
+    return _claimed_row(obligation_id, session_key, platform, chat_id, thread_id, content, attempts,
+                        profile or "default", needs_marker=True, last_error=last_error)
+
+
+def _mirror_text_delivered(conn, obligation_id: str, now: float) -> None:
+    """The text component of *obligation_id* is delivered when its row is: same transaction."""
+    conn.execute(
+        """UPDATE delivery_components SET state=?, updated_at=?
+           WHERE obligation_id=? AND component_id='text' AND state != ?
+             AND EXISTS (SELECT 1 FROM delivery_obligations WHERE obligation_id=? AND state='delivered')""",
+        (COMPONENT_DELIVERED, now, obligation_id, COMPONENT_DELIVERED, obligation_id))
+
+
+class ObligationTaken(RuntimeError):
+    """The obligation id already holds another reply (``record_obligation(replace=False)``)."""
+
+
 def record_obligation(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
                       thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
-                      acp_update_id: Optional[str] = None) -> None:
-    """Record a final response as owed to the platform (state='pending')."""
+                      acp_update_id: Optional[str] = None, replace: bool = True) -> None:
+    """Record a final response as owed to the platform (state='pending'). ``replace=False`` is for an
+    id that names the input, run and destination rather than the text (``inbound_obligation_id``): an
+    existing row is never replaced, so a later reply (an error notice, a retry) cannot take over an
+    earlier answer's row, delivered or not. The same text again leaves the row as it is; another text
+    raises ``ObligationTaken`` and records nothing."""
     now, (pid, started) = time.time(), _owner_stamp()
     with _DB_LOCK, _transaction() as conn:
         conn.execute(
-            """INSERT OR REPLACE INTO delivery_obligations
+            f"""INSERT OR {'REPLACE' if replace else 'IGNORE'} INTO delivery_obligations
                (obligation_id, session_key, platform, chat_id, thread_id,
                 content, state, attempts, created_at, updated_at,
                 owner_pid, owner_started_at, adapter_profile, acp_update_id)
@@ -301,6 +685,11 @@ def record_obligation(*, obligation_id: str, session_key: str, platform: str, ch
             (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
              content, now, now, pid, started, str(adapter_profile).strip() if adapter_profile else "default",
              str(acp_update_id) if acp_update_id is not None else None))
+        if not replace:
+            held = conn.execute("SELECT content FROM delivery_obligations WHERE obligation_id=?",
+                                (obligation_id,)).fetchone()
+            if held is None or held[0] != content:
+                raise ObligationTaken(f"obligation {obligation_id} already holds another reply")
         # Same transaction, same connection: the cron ledgers prune this way too
         # (cron/delivery_queue._prune_terminal_unlocked, cron/executions._prune_unlocked).
         _prune_unlocked(conn, now)
@@ -423,15 +812,35 @@ def mark_blocked(obligation_id: str, reason: str, *, attempt: Optional[int] = No
     return _update_state(obligation_id, "blocked", reason, attempt=attempt)
 
 
+def record_delivered(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
+                     thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None) -> None:
+    """Record a reply that reached the chat without a ledgered send (a stream whose final delivery
+    the consumer confirmed) as 'delivered' under *obligation_id*. An existing row is left as it is;
+    the text component follows whatever the row then reads."""
+    now = time.time()
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO delivery_obligations
+               (obligation_id, session_key, platform, chat_id, thread_id,
+                content, state, attempts, created_at, updated_at, adapter_profile)
+               VALUES (?, ?, ?, ?, ?, ?, 'delivered', 1, ?, ?, ?)""",
+            (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
+             content, now, now, str(adapter_profile).strip() if adapter_profile else "default"))
+        _mirror_text_delivered(conn, obligation_id, now)
+        _prune_unlocked(conn, now)
+
+
 def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
                             thread_id: Optional[str], content: str, since: float,
-                            adapter_profile: Optional[str] = None) -> None:
+                            adapter_profile: Optional[str] = None, same_reply_dedupe: bool = True) -> None:
     """Adopt a reply a killed process persisted but never ledgered. Unowned, so this boot's sweep
     claims it, and 'attempting', because a streamed reply may already be on screen: it is
     redelivered once, with the recovered marker. A no-op when the same reply was already ledgered
     since *since* (the turn start), and idempotent across boots that die before their sweep. A managed
     /acp answer's row is never "the same reply": an ordinary reply with identical text is its own
-    delivery."""
+    delivery. ``same_reply_dedupe=False`` is for a caller whose *obligation_id* already names the one
+    message the reply answers (an inbound record's recovery id): only that id is deduplicated, so two
+    messages answered with the same text stay two deliveries."""
     now = time.time()
     with _DB_LOCK, _transaction() as conn:
         conn.execute(
@@ -440,12 +849,12 @@ def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: s
                 content, state, attempts, created_at, updated_at,
                 owner_pid, owner_started_at, adapter_profile)
                SELECT ?, ?, ?, ?, ?, ?, 'attempting', 0, ?, ?, NULL, NULL, ?
-               WHERE NOT EXISTS (SELECT 1 FROM delivery_obligations
-                                 WHERE session_key = ? AND content = ? AND created_at >= ?
-                                   AND acp_update_id IS NULL)""",
+               WHERE ? OR NOT EXISTS (SELECT 1 FROM delivery_obligations
+                                      WHERE session_key = ? AND content = ? AND created_at >= ?
+                                        AND acp_update_id IS NULL)""",
             (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
              content, now, now, str(adapter_profile).strip() if adapter_profile else "default",
-             session_key, content, since))
+             0 if same_reply_dedupe else 1, session_key, content, since))
 
 
 def mark_attempting(obligation_id: str) -> None:
@@ -496,6 +905,7 @@ def _update_state(obligation_id: str, state: str, error: str = "", *, attempt: O
     matches nothing, so its stale outcome cannot overwrite the newer claim's (a delivered row turned back
     to failed is sent again). ``attempt=None`` keeps the unconditional write."""
     pid = _owner_stamp()[0] if attempt is not None else None
+    now = time.time()
     with _DB_LOCK, _transaction() as conn:
         cursor = conn.execute(
             """UPDATE delivery_obligations
@@ -503,8 +913,10 @@ def _update_state(obligation_id: str, state: str, error: str = "", *, attempt: O
                    delivered_message_ids=COALESCE(?, delivered_message_ids)
                WHERE obligation_id=?
                  AND (? IS NULL OR (state='attempting' AND owner_pid IS ? AND attempts=?))""",
-            (state, time.time(), error[:500] if error else None, delivered_message_ids,
+            (state, now, error[:500] if error else None, delivered_message_ids,
              obligation_id, attempt, pid, attempt))
+        if cursor.rowcount and state == "delivered":
+            _mirror_text_delivered(conn, obligation_id, now)
     return bool(cursor.rowcount)
 
 
@@ -567,7 +979,7 @@ def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Opt
              owner_pid, owner_started_at, adapter_profile, last_error, updated_at) in rows:
             if _owner_alive(owner_pid, owner_started_at):
                 continue  # a live gateway still owns this row
-            if attempts >= MAX_ATTEMPTS or (now - created_at) > STALE_AFTER_SECONDS:  # exhausted -> abandoned
+            if _retry_spent(attempts, created_at, now):  # exhausted -> abandoned
                 conn.execute(
                     """UPDATE delivery_obligations
                        SET state='abandoned', updated_at=? WHERE obligation_id=?""", (now, oid))
@@ -649,7 +1061,7 @@ def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
             if due is None:
                 continue
             owner_guard = (now, oid, owner_pid, owner_started_at)
-            if attempts >= MAX_ATTEMPTS or (now - created_at) > STALE_AFTER_SECONDS:  # exhausted -> abandoned
+            if _retry_spent(attempts, created_at, now):  # exhausted -> abandoned
                 if conn.execute(
                         """UPDATE delivery_obligations
                            SET state='abandoned', updated_at=?
@@ -699,7 +1111,7 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
         if is_reconnect_only(last_error):
             continue
         due = retry_not_before(updated_at, last_error, attempts)
-        if due is None or attempts >= MAX_ATTEMPTS or (now - created_at) > STALE_AFTER_SECONDS:
+        if due is None or _retry_spent(attempts, created_at, now):
             continue
         key = (platform, adapter_profile or "default")
         if key not in earliest or due < earliest[key]:
@@ -708,26 +1120,113 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
             for (platform, profile), due in sorted(earliest.items())]
 
 
+_NOT_OWED = """NOT EXISTS (SELECT 1 FROM delivery_components c
+                        WHERE c.obligation_id = delivery_obligations.obligation_id AND c.state != 'delivered')"""
+
+
+def inbound_record_replies(record: Dict[str, Any]) -> List[str]:
+    """The replies a stored inbound record (gateway/shutdown_flush.py) can be settled from at a start
+    (gateway/run_startup.py, _owe_stored_answer): the answer and the notice of every run the record admitted,
+    to its destination. Raises when the record's event cannot be read."""
+    from gateway import shutdown_flush
+    source = shutdown_flush.inbound_event_from_record(record).source
+    replies: List[str] = []
+    for run in range(shutdown_flush.inbound_record_run(record) + 1):
+        reply = InboundObligation.to(record["session_key"], inbound_answer_ref(record["recovery_id"], run), source)
+        replies += [reply.reply_id(REPLY_ANSWER), reply.reply_id(REPLY_NOTICE)]
+    return replies
+
+
+def _held_by_inbound_records(conn) -> Optional[List[str]]:
+    """The obligations retention must keep while an inbound record is still on disk, or None when the
+    records cannot be known (retention then keeps everything). A record is settled from its own replies
+    (``inbound_record_replies``) or, when its message was folded into another, from the reply of the message
+    that absorbed it: an id only the transcript names, and the absorbing record may be long gone. So every
+    obligation of a record's session is kept, and every attachment-only reply (components, no row), until the
+    record is gone. A record that cannot be read now is still on disk: it holds its session if its session is
+    known, and holds everything (None) if even that cannot be read, never nothing. The same goes for a spool
+    that cannot be listed (``Path.glob`` and ``load_inbound_records`` read that as an empty one)."""
+    import json as _json
+    from gateway import shutdown_flush
+    from hermes_constants import get_process_hermes_home
+    try:
+        records = shutdown_flush.load_inbound_records()
+        spool = get_process_hermes_home() / "pending_messages"
+        prefix = shutdown_flush._INBOUND_PREFIX  # noqa: SLF001
+        try:
+            names = os.listdir(spool)
+        except FileNotFoundError:
+            names = []  # no spool: no record. Any other failure to list is "unknown" (raised below)
+        listed = {spool / name for name in names if name.startswith(prefix) and name.endswith(".json")}
+        loaded = {spool / f"{prefix}{r['recovery_id']}.json" for r in records}
+        sessions = {r["session_key"] for r in records}
+        for path in listed - loaded:
+            # load_inbound_records omits a file it could not read or parse. One that cannot be read right now
+            # (a permission or I/O fault) is a record on disk all the same; one that reads and is not a
+            # record is never settled from, so it holds nothing.
+            try:
+                data = _json.loads(path.read_text(encoding="utf-8"))
+            except ValueError:
+                continue
+            if isinstance(data, dict) and isinstance(data.get("session_key"), str):
+                sessions.add(data["session_key"])
+    except Exception:
+        logger.warning("Could not read the inbound records; retention keeps every reply this time", exc_info=True)
+        return None
+    held: List[str] = []
+    for record in records:
+        try:
+            held += inbound_record_replies(record)
+        except Exception:
+            continue  # its event cannot be read; its session is held below
+    if sessions:
+        held += [row[0] for row in conn.execute(
+            "SELECT obligation_id FROM delivery_obligations WHERE session_key IN (SELECT value FROM json_each(?))",
+            (_json.dumps(sorted(sessions)),))]
+        held += [row[0] for row in conn.execute(
+            """SELECT DISTINCT obligation_id FROM delivery_components
+               WHERE obligation_id NOT IN (SELECT obligation_id FROM delivery_obligations)""")]
+    return held
+
+
 def _prune_unlocked(conn, now: float) -> None:
     """Retention DELETEs on the caller's open connection — must run inside the caller's transaction."""
+    import json as _json
+    # A reply an inbound record still on disk can be settled from (its own, or that of the message it was
+    # folded into) is that record's completion evidence: were it pruned, the next start would find no reply
+    # and send the answer in the transcript again. It is kept, delivered or not, until the record is gone.
+    held = _held_by_inbound_records(conn)
+    if held is None:
+        return
+    unheld = "obligation_id NOT IN (SELECT value FROM json_each(?))"
+    held_ids = _json.dumps(held)
     # An /acp answer row is the evidence its receipt settles from (and the startup sweep reads before
-    # declaring a death before answer), so it outlives the ordinary retention and the row cap.
+    # declaring a death before answer), so it outlives the ordinary retention and the row cap. The row of a
+    # reply whose components are still owed is kept too (abandoned or not): it is that reply's retry state
+    # and its source, which a later start reactivates (reactivate_expired).
     conn.execute(
-        """DELETE FROM delivery_obligations
+        f"""DELETE FROM delivery_obligations
            WHERE state IN ('delivered', 'abandoned', 'blocked') AND updated_at < ?
-             AND (acp_update_id IS NULL OR updated_at < ?)""",
-        (now - _RETENTION_SECONDS, now - _ACP_RETENTION_SECONDS))
+             AND (acp_update_id IS NULL OR updated_at < ?) AND {_NOT_OWED} AND {unheld}""",
+        (now - _RETENTION_SECONDS, now - _ACP_RETENTION_SECONDS, held_ids))
+    # A reply's components go together, once every one has been delivered for the retention period; one
+    # still owed keeps them all.
+    conn.execute(
+        f"""DELETE FROM delivery_components WHERE obligation_id IN (
+             SELECT obligation_id FROM delivery_components WHERE {unheld} GROUP BY obligation_id
+             HAVING MIN(state = 'delivered') = 1 AND MAX(updated_at) < ?)""", (held_ids, now - _RETENTION_SECONDS))
     total = conn.execute("SELECT COUNT(*) FROM delivery_obligations WHERE acp_update_id IS NULL").fetchone()[0]
     if total > _MAX_ROWS:
         conn.execute(
-            """DELETE FROM delivery_obligations WHERE obligation_id IN (
-                 SELECT obligation_id FROM delivery_obligations WHERE acp_update_id IS NULL
+            f"""DELETE FROM delivery_obligations WHERE obligation_id IN (
+                 SELECT obligation_id FROM delivery_obligations
+                 WHERE acp_update_id IS NULL AND {_NOT_OWED} AND {unheld}
                  ORDER BY CASE state
                             WHEN 'delivered' THEN 0
                             WHEN 'abandoned' THEN 1
                             ELSE 2
                           END, updated_at ASC
-                 LIMIT ?)""", (total - _MAX_ROWS,))
+                 LIMIT ?)""", (held_ids, total - _MAX_ROWS))
 
 
 def ledger_enabled(config: Optional[dict[str, Any]] = None) -> bool:

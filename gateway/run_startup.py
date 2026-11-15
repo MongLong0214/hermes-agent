@@ -809,69 +809,402 @@ class GatewayStartupMixin:
         event = shutdown_flush.inbound_event_from_record(record)
         restore_identity(event.source, runner=self, transport_profile=record.get("transport_profile"))
         event._inbound_record_id, event._inbound_record_order = record["recovery_id"], record.get("order")
+        event._inbound_record_key, event._inbound_readmitted = record["session_key"], True
         event._hermes_startup_restore_replay = True  # accepted before the restart: not held by the gate
         return event, self._delivery_adapter_for(event.source)
 
     async def _readmit_session_records(self, session_key: str, targets: list) -> None:
-        """Run one session's stored messages in order. A message the transcript shows answered (its user
-        row, by message id, followed by a final reply) is consumed without a turn. The record, not an
-        empty auto-resume, answers the interrupted turn, so the session's resume flag is cleared first. A
-        message the inbound path declined (refused, a command, steered into a running turn) is consumed;
-        one it queued keeps its record until its own turn settles it."""
-        from gateway import shutdown_flush
+        """Run one session's stored messages in order. Each is first settled through the boundary from
+        what the ledger and the transcript hold (``_settle_stored_inbound``): a delivered answer, or one
+        owed and now redelivered, ends it without a second turn. A message with no completed answer runs
+        again, through the ordinary inbound path, under a run fixed in its record first
+        (``_allocate_inbound_run``); the record, not an empty auto-resume, answers the interrupted turn,
+        so the session's resume flag is cleared first. A lookup that fails, or a run that cannot be
+        fixed, stops the session here with every remaining record kept: nothing is run on an unknown,
+        and a later call (a reconnect) or the next start tries again."""
         cleared = False
-        for record, event, adapter in targets:
+        live = self._inbound_live_ids()
+        for index, (record, event, adapter) in enumerate(targets):
             recovery_id = record["recovery_id"]
-            if await self._inbound_record_answered(record):
-                logger.info("Stored owner message %s on %s was already answered; consumed", recovery_id, session_key)
-                shutdown_flush.discard_inbound_record(recovery_id)
+            state = await self._settle_stored_inbound(record, adapter)
+            if state in ("settled", "owed"):
                 continue
-            if not cleared:
-                cleared = True
-                with suppress(Exception):
-                    await self.async_session_store.clear_resume_pending(session_key)
-            try:
-                await adapter.handle_message(event)
-                session_tasks = getattr(adapter, "_session_tasks", {})
-                task = session_tasks.get(session_key) if isinstance(session_tasks, dict) else None
-                if task is not None:
-                    await asyncio.shield(task)
-            except Exception:
-                logger.warning("Re-admitting stored owner message %s failed; kept", recovery_id, exc_info=True)
-                continue
-            if (getattr(event, "_inbound_record_id", None) == recovery_id
-                    and not getattr(event, "_inbound_record_claimed", False)
-                    and not self._draining and not self._event_is_queued(session_key, event)):
-                shutdown_flush.discard_inbound_record(recovery_id)
+            if state == "unanswered":
+                run = await self._allocate_inbound_run(record, event)
+                if run is not None:
+                    if not cleared:
+                        cleared = True
+                        with suppress(Exception):
+                            await self.async_session_store.clear_resume_pending(session_key)
+                    try:
+                        await adapter.handle_message(event)
+                        session_tasks = getattr(adapter, "_session_tasks", {})
+                        task = session_tasks.get(session_key) if isinstance(session_tasks, dict) else None
+                        if task is not None:
+                            await asyncio.shield(task)
+                    except Exception:
+                        logger.warning("Re-admitting stored owner message %s failed; kept", recovery_id,
+                                       exc_info=True)
+                    continue
+            logger.warning("Stored owner message %s on %s could not be settled or run (%s); it and the "
+                           "session's later stored messages are kept", recovery_id, session_key, state)
+            live.difference_update(later["recovery_id"] for later, _event, _adapter in targets[index:])
+            return
 
-    async def _inbound_record_answered(self, record: dict) -> bool:
-        """True when the record's message already has its answer in the transcript: its user row (by
-        platform message id) is followed by a final assistant reply before the next user row. A record
-        without a message id cannot be matched and is re-admitted."""
-        from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
-        message_id = record["event"].get("message_id")
-        entry = self.session_store.lookup_by_session_key_existing(record["session_key"]) if message_id else None
-        if entry is None:
-            return False
+    async def _allocate_inbound_run(self, record: dict, event: MessageEvent) -> Optional[int]:
+        """Fix the run a stored message is about to start, in its record, before it is admitted: one past
+        the run the record last admitted (gateway/shutdown_flush.py, inbound_record_run), so a rerun's
+        reply never takes over an earlier run's obligation, owed or delivered. None, and nothing is
+        admitted, when the record could not be rewritten."""
+        from gateway import shutdown_flush
+        run = shutdown_flush.inbound_record_run(record) + 1
         try:
-            history = await self.async_session_store.load_transcript(entry.session_id)
+            await asyncio.to_thread(shutdown_flush.set_inbound_record_run, record, run)
         except Exception:
-            return False
-        answered = asking = False
-        for row in history:
+            logger.warning("Could not fix the next run of stored owner message %s; it is not admitted",
+                           record["recovery_id"], exc_info=True)
+            return None
+        record["run"] = event._inbound_run = run
+        return run
+
+    async def _settle_stored_inbound(self, record: dict, adapter: Any = None) -> str:
+        """Settle a stored message an earlier process left, through the boundary (gateway/run_inbound.py,
+        _settle_inbound), from what the ledger, and only then its transcript, hold
+        (``_owe_stored_answer``): "settled" when its answer owes nothing, or its reply's completion
+        (delivery_ledger.inbound_completion) reads COMPLETE (then only the record and marker are cleaned
+        up); "owed" when that reply is still incomplete: the ledger is redelivered (the text), a text whose
+        retry budget is spent gets its bounded reactivation (``_reactivate_expired_reply``), the
+        attachments not yet delivered are sent on *adapter* (never one already delivered), and the record
+        stays until the decision reads COMPLETE; "unanswered" when nothing in the ledger names this run's
+        reply and the transcript holds no completed answer (it runs again); "unknown" when a lookup or a
+        write failed (it stays, and is not run)."""
+        from gateway import shutdown_flush
+        from gateway.delivery_ledger import InboundObligation
+        from gateway.run_inbound import INBOUND_NO_REPLY
+        key, recovery_id = record["session_key"], record["recovery_id"]
+        try:
+            source = shutdown_flush.inbound_event_from_record(record).source
+            status, answer_ref = await self._owe_stored_answer(record)
+        except Exception:
+            logger.warning("Reading the stored answer of %s failed; kept", recovery_id, exc_info=True)
+            return "unknown"
+        if status == "unanswered":
+            return status
+        if status == "no_reply":
+            settled = await self._settle_inbound([recovery_id], INBOUND_NO_REPLY)
+        else:
+            obligation = InboundObligation.to(key, answer_ref, source)
+            if status == "owed":
+                with _log_suppressed(logging.WARNING, "Redelivering an answered stored message failed: %s"):
+                    await self._redeliver_pending_obligations()
+                with _log_suppressed(logging.WARNING, "Reactivating a stored message's expired reply failed: %s",
+                                     exc_info=True):
+                    await self._reactivate_expired_reply(obligation)
+                with _log_suppressed(logging.WARNING, "Redelivering a stored message's attachments failed: %s",
+                                     exc_info=True):
+                    await self._redeliver_owed_attachments(obligation, source, adapter)
+            settled = await self._settle_inbound([recovery_id], obligation)
+        return "settled" if settled else ("unknown" if settled is None else "owed")
+
+    async def _reactivate_expired_reply(self, obligation: Any) -> None:
+        """The stored reply's text spent its retry budget undelivered (``EXPIRED``): this start, a sign
+        the fault may have cleared, gives it one more send (delivery_ledger.reactivate_expired, bounded
+        by MAX_REACTIVATIONS, never for a dead chat). Refused, the record and the reply stay, reported;
+        past the bound it is parked until ``hermes gateway deliveries resume``."""
+        from gateway.delivery_ledger import EXPIRED, inbound_completion, reactivate_expired
+        state, reply_id = await asyncio.to_thread(inbound_completion, obligation)
+        if state != EXPIRED:
+            return
+        claimed = await asyncio.to_thread(reactivate_expired, reply_id)
+        if claimed is None:
+            logger.error("Stored reply %s spent its retry budget undelivered and is not reactivated (its bound is "
+                         "reached, its chat refused it for good, or another process holds it); its record and "
+                         "its text stay. A reply past its bound is parked: no restart sends it again until "
+                         "`hermes gateway deliveries resume` does", reply_id)
+            return
+        await self._redeliver_claimed_obligations([claimed])
+
+    async def _redeliver_owed_attachments(self, obligation: Any, source: Any, adapter: Any) -> None:
+        """Send the attachments the stored reply of *obligation* (its answer, or the notice that ends its
+        message) still owes (platforms/base.py, redeliver_owed_attachments), on the bot that received
+        the message: each at most MAX_REACTIVATIONS starts (delivery_ledger.claim_attachment_redelivery).
+        One whose tries are spent is parked: it keeps its state and its record, and is reported, never
+        tried again by a restart until ``hermes gateway deliveries resume`` resumes it."""
+        from gateway.delivery_ledger import (
+            MAX_REACTIVATIONS, claim_attachment_redelivery, inbound_completion, obligation_components)
+        _state, obligation_id = await asyncio.to_thread(inbound_completion, obligation)
+        if obligation_id is None:
+            return
+        held = await asyncio.to_thread(obligation_components, obligation_id)
+        if not any(c.get("kind") != "text" and c.get("state") != "delivered" for c in held):
+            return
+        adapter = adapter if adapter is not None else self._delivery_adapter_for(source)
+        if not isinstance(adapter, BasePlatformAdapter):
+            logger.info("Stored reply %s owes attachments but its bot is offline; they wait", obligation_id)
+            return
+        claimed, parked = await asyncio.to_thread(claim_attachment_redelivery, obligation_id)
+        for part in parked:
+            logger.error("Stored reply %s: its attachment %s is still %s after %d later starts tried it; it is "
+                         "parked: no restart tries it again until `hermes gateway deliveries resume` does, and "
+                         "the message's record stays", obligation_id, part.get("path") or part.get("url"),
+                         part.get("state"), MAX_REACTIVATIONS)
+        if claimed:
+            await adapter.redeliver_owed_attachments(
+                source, obligation_id, claimed, session_key=obligation.session_key,
+                metadata={"thread_id": source.thread_id} if getattr(source, "thread_id", None) else None)
+
+    async def _ledger_answered_inbound_records(self) -> int:
+        """Boot pass, before the marker recovery and the delivery sweep: every stored message of an
+        earlier process whose reply is owed (``_owe_stored_answer``: an incomplete obligation in the
+        ledger, or an answer the transcript holds that no obligation names yet) has that reply's text
+        in the ledger for the sweep. Nothing is deleted or sent here: the record goes once every
+        component of its reply reads back delivered (``_settle_stored_inbound``). Returns how many
+        replies are owed."""
+        from gateway import shutdown_flush
+        live = self._inbound_live_ids()
+        owed = 0
+        for record in shutdown_flush.load_inbound_records():
+            if record["recovery_id"] not in live:
+                try:
+                    owed += (await self._owe_stored_answer(record))[0] == "owed"
+                except Exception:
+                    logger.warning("Reading the stored answer of %s failed; kept", record["recovery_id"],
+                                   exc_info=True)
+        return owed
+
+    async def _owe_stored_answer(self, record: dict) -> Tuple[str, Optional[str]]:
+        """What a stored message's reply owes, decided by the delivery ledger first
+        (delivery_ledger.inbound_completion, the one decision the settlement boundary reads too) and
+        by the transcript only when the ledger holds nothing for it. The decision checked first is that
+        of this input, the run its record admitted, and its destination, never the reply text:
+        ``("complete", ref)`` when the reply is delivered (only the record and marker are left to clean
+        up, the message is never run again); ``("owed", ref)`` when it is stored and still owed
+        (``_resume_stored_obligation``). Only with nothing in the ledger, or only the reply of a run a
+        restart cut short (``OPEN``: a notice, which never stands in for the answer, or a provisional
+        answer), is the transcript read: the user row that names the record, and the run it answered,
+        may name another obligation (a message folded into another), which is decided the same way.
+        Otherwise that run's completed answer is owed now under its answer obligation, its components
+        read from the answer as stored (its ``MEDIA:`` files and images are attachments, never stripped
+        to decide that there is no answer) and stored before anything is sent, its text owed as a
+        crash-left reply (``("owed", ref)``); a provisional answer of that run is confirmed as it.
+        ``("no_reply", None)`` when that answer presents nothing (a muted or silent machinery reply),
+        ``("unanswered", None)`` when there is no completed answer or no ledger can owe it (the message
+        runs again). Raises when the ledger or the transcript cannot be read or written: a failed lookup
+        never authorizes a run, and is never "no answer"."""
+        from gateway import shutdown_flush
+        from gateway.delivery_ledger import (
+            OPEN, REPLY, REPLY_ANSWER, InboundObligation, confirm_answer, inbound_answer_ref, inbound_completion,
+            ledger_enabled, obligation_components, record_components, record_crash_left_reply)
+        from hermes_cli.timefmt import coerce_epoch
+        key, recovery_id = record["session_key"], record["recovery_id"]
+        source = shutdown_flush.inbound_event_from_record(record).source
+        platform = str(getattr(source.platform, "value", source.platform))
+        enabled = await asyncio.to_thread(ledger_enabled)
+        own = InboundObligation.to(key, inbound_answer_ref(recovery_id, shutdown_flush.inbound_record_run(record)),
+                                   source)
+        if enabled:
+            decision = await asyncio.to_thread(inbound_completion, own)
+            if decision[0] not in (None, OPEN):
+                return await self._resume_stored_obligation(record, own, decision)
+        # Nothing in the ledger settles it (or only what a run a restart cut short still sent): the
+        # transcript says whether the run answered.
+        found = await self._inbound_record_answer(record)
+        if found is None:
+            return "unanswered", None
+        history, asked_at, origin, answered_as, answered_run = found
+        answered = InboundObligation.to(key, inbound_answer_ref(answered_as, answered_run), source)
+        if enabled and answered != own:
+            decision = await asyncio.to_thread(inbound_completion, answered)
+            if decision[0] not in (None, OPEN):
+                return await self._resume_stored_obligation(record, answered, decision, found)
+        content = self._crash_left_reply(history, 0.0, origin, keep_media=True)
+        if content is None:
+            return "unanswered", None
+        if not content:
+            return "no_reply", None
+        if not enabled:
+            return "unanswered", None  # nothing could owe the answer: the message runs again instead
+        answer_id = answered.obligation_id
+        if await asyncio.to_thread(obligation_components, answer_id):
+            # What that run sent before a restart cut it short was its answer: the transcript holds it.
+            await asyncio.to_thread(confirm_answer, answer_id)
+            return await self._resume_stored_obligation(
+                record, answered, await asyncio.to_thread(inbound_completion, answered), found)
+        parts = self._stored_answer_parts(content, origin, key)
+        await asyncio.to_thread(record_components, answer_id,
+                                [{**part, REPLY: REPLY_ANSWER} for part in parts.components()])
+        if parts.text_content:
+            # Keyed by the answered record alone: another message answered with the same text is its own
+            # delivery.
+            await asyncio.to_thread(
+                record_crash_left_reply, obligation_id=answer_id, session_key=key, platform=platform,
+                chat_id=source.chat_id, thread_id=source.thread_id, content=parts.text_content,
+                since=coerce_epoch(asked_at) or 0.0, adapter_profile=record.get("transport_profile"),
+                same_reply_dedupe=False)
+        logger.info("Stored owner message %s on %s was answered before the restart; its answer is owed "
+                    "through the delivery ledger", recovery_id, key)
+        return "owed", answered.answer_ref
+
+    async def _resume_stored_obligation(self, record: dict, obligation: Any, decision: tuple,
+                                        found: Any = None) -> Tuple[str, Optional[str]]:
+        """A stored message's reply already in the ledger, as ``inbound_completion`` decided it
+        (*decision*: its state and the obligation that holds the reply). COMPLETE: nothing is sent, the
+        record and marker are only cleaned up. OWED, MISSING or EXPIRED: a text component that has no row
+        any more (the text's own ledger write failed) is owed again from the stored text, as a reply that
+        may already be on screen; attachments, and an expired text's reactivation, follow in
+        ``_settle_stored_inbound``. A row that carries only the text, from before components were stored
+        (UNTRACKED), is never taken as complete: what else its reply required is read from the
+        transcript answer of that very run and stored beside the row; with no such answer it is kept
+        and reported, never run again."""
+        from gateway import shutdown_flush
+        from gateway.delivery_ledger import (
+            COMPLETE, REPLY, REPLY_ANSWER, UNTRACKED, InboundObligation, inbound_answer_ref, obligation_components,
+            record_components, record_crash_left_reply)
+        state, reply_id = decision
+        if state == COMPLETE:
+            return "complete", obligation.answer_ref
+        key = record["session_key"]
+        source = shutdown_flush.inbound_event_from_record(record).source
+        platform = str(getattr(source.platform, "value", source.platform))
+        if state == UNTRACKED:
+            found = found if found is not None else await self._inbound_record_answer(record)
+            content = None
+            if found is not None and InboundObligation.to(
+                    key, inbound_answer_ref(found[3], found[4]), source) == obligation:
+                content = self._crash_left_reply(found[0], 0.0, found[2], keep_media=True)
+            if not content:
+                logger.error("Stored owner message %s on %s: the ledger holds a reply for it without the "
+                             "components that reply requires, and its transcript has no answer to read them "
+                             "from; its record is kept and it is not run again", record["recovery_id"], key)
+                return "owed", obligation.answer_ref
+            parts = self._stored_answer_parts(content, found[2], key)
+            components = [{**part, REPLY: REPLY_ANSWER} for part in parts.components()]
+            if not any(part["kind"] == "text" for part in components):
+                components.insert(0, {"id": "text", "kind": "text", "text": content, REPLY: REPLY_ANSWER})
+            await asyncio.to_thread(record_components, reply_id, components)
+            return "owed", obligation.answer_ref
+        for part in await asyncio.to_thread(obligation_components, reply_id):
+            if part.get("kind") == "text" and part.get("state") != "delivered" and part.get("text"):
+                await asyncio.to_thread(
+                    record_crash_left_reply, obligation_id=reply_id, session_key=key, platform=platform,
+                    chat_id=source.chat_id, thread_id=source.thread_id, content=part["text"], since=0.0,
+                    adapter_profile=record.get("transport_profile"), same_reply_dedupe=False)
+        return "owed", obligation.answer_ref
+
+    def _stored_answer_parts(self, content: str, origin: Any, key: str):
+        """The components of a stored answer's presented content (``_crash_left_reply`` with its media
+        kept) as the adapter's final would deliver it (platforms/base.py, extract_reply_parts), so its
+        MEDIA: files and images are owed as attachments, not shown as text, and one whose file is gone
+        or that the policy refuses is still owed (its send records it missing or blocked). A silence
+        marker's notice is text only."""
+        try:
+            scope = self._media_delivery_scope_for_source(origin)
+        except Exception:
+            scope = nullcontext()
+        with scope:
+            return BasePlatformAdapter.extract_reply_parts(content, session_key=key)
+
+    async def _inbound_record_answer(self, record: dict):
+        """``(history up to the answer, asked-at timestamp, origin, answered record id, its run)`` when
+        the record's message already has its final, completed answer in the transcript; None when it
+        has none (or the session does not exist). Raises when the session or its transcript cannot be
+        read: an unreadable transcript is never "no answer". The user row is the one that names the
+        record, as its own (``display_metadata.inbound_recovery_id``, written when the turn persists it,
+        the answered record id) or as a message folded into it (``inbound_absorbed_ids``), and names the
+        run (``inbound_run``, absent for the first). The answer is the next assistant row before another
+        user row that completed the turn: no tool calls, text, not the failed-turn notice, and either
+        the model ended its turn there (``finish_reason`` "stop") or the finalizer closed a completed
+        turn with it (``display_metadata.turn_completed``, agent/turn_finalizer.py, a recovery or
+        fallback reply). A fragment, a truncated ("length"), interrupted or failed reply does not count:
+        the message runs again."""
+        from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
+        from agent.message_metadata import TURN_COMPLETED_METADATA_KEY
+        recovery_id = record["recovery_id"]
+        entry = self.session_store.lookup_by_session_key_existing(record["session_key"])
+        if entry is None:
+            return None
+        history = await self.async_session_store.load_transcript(entry.session_id)
+        answer = asked_at = answered_as = answered_run = None
+        asking = False
+        for index, row in enumerate(history):
+            meta = row.get("display_metadata") if isinstance(row.get("display_metadata"), dict) else {}
             if row.get("role") == "user":
-                asking = str(row.get("message_id") or "") == str(message_id)
-                answered = answered and not asking  # a later copy of the message is asked anew
-            elif (asking and row.get("role") == "assistant" and not row.get("tool_calls")
-                  and isinstance(row.get("content"), str) and row["content"].strip()
+                absorbed = meta.get("inbound_absorbed_ids")
+                asking = meta.get("inbound_recovery_id") == recovery_id or (
+                    isinstance(absorbed, list) and recovery_id in absorbed)
+                if asking:  # a later copy of the message is asked anew
+                    answer, asked_at, answered_as = None, row.get("timestamp"), meta.get("inbound_recovery_id")
+                    answered_run = meta.get("inbound_run")
+            elif (asking and row.get("role") == "assistant"
+                  and (row.get("finish_reason") == "stop" or meta.get(TURN_COMPLETED_METADATA_KEY) is True)
+                  and not row.get("tool_calls") and isinstance(row.get("content"), str) and row["content"].strip()
                   and row.get("display_kind") != FAILED_TURN_DISPLAY_KIND):
-                answered, asking = True, False
-        return answered
+                answer, asking = index, False
+            elif asking and row.get("role") == "assistant" and not row.get("tool_calls"):
+                asking = False  # its turn ended without a completed answer
+        if answer is None:
+            return None
+        if getattr(entry, "origin", None) is not None:
+            origin = entry.origin
+        else:
+            from gateway import shutdown_flush
+            origin = shutdown_flush.inbound_event_from_record(record).source
+        return history[:answer + 1], asked_at, origin, answered_as or recovery_id, answered_run
+
+    async def _inbound_turn_markers(self) -> dict:
+        """Marker token -> (session key, token) of every crash-left turn marker whose turn's user row (the
+        session's last) names a stored message on disk, or whose transcript could not be read while
+        the session holds one. That message's record owes the turn's answer (``_settle_stored_inbound``),
+        so the marker recovery neither ledgers it a second time nor resumes the turn: the marker is left
+        exactly as it is and goes with the record, once its answer reads back delivered
+        (gateway/run_inbound.py, _settle_inbound)."""
+        from gateway import shutdown_flush
+        try:
+            records = shutdown_flush.load_inbound_records()
+        except Exception:
+            return {}
+        live = self._inbound_live_ids()
+        stored: Dict[str, list] = {}
+        for record in records:
+            if record["recovery_id"] not in live:
+                stored.setdefault(record["session_key"], []).append(record["recovery_id"])
+        if not stored:
+            return {}
+        with self.session_store._lock:  # noqa: SLF001 — snapshot under lock
+            self.session_store._ensure_loaded_locked()  # noqa: SLF001
+            marked = [(e.session_key, e.session_id, e.active_turn_token)
+                      for e in self.session_store._entries.values()  # noqa: SLF001
+                      if e.active_turn_token and e.session_key in stored]
+        held, holds = {}, self._inbound_held_markers()
+        for key, session_id, token in marked:
+            try:
+                history = await self.async_session_store.load_transcript(session_id)
+                prompt = next((m for m in reversed(history) if m.get("role") == "user"), {})
+                meta = prompt.get("display_metadata") if isinstance(prompt.get("display_metadata"), dict) else {}
+                named = [meta.get("inbound_recovery_id"), *(meta.get("inbound_absorbed_ids") or ())]
+                owners = [rid for rid in stored[key] if rid in named]
+            except Exception:
+                owners = list(stored[key])  # unreadable: the stored messages may own it
+            if owners:
+                held[token] = (key, token)
+                for recovery_id in owners:
+                    holds[recovery_id] = (key, token)
+        return held
 
     def _event_is_queued(self, session_key: str, event: MessageEvent) -> bool:
+        """*event* waits in the session's queue: the pending slot, the FIFO overflow, or a busy-text
+        debounce buffer."""
         adapter = self._adapter_holding_pending(session_key)
         head = adapter._pending_messages.get(session_key) if adapter is not None else None
-        return head is event or any(queued is event for queued in (self._overflow_queue(session_key) or ()))
+        if head is event or any(queued is event for queued in (self._overflow_queue(session_key) or ())):
+            return True
+        for adapters in (self._primary_adapters(), *self._profile_adapters_map().values()):
+            for each in (adapters or {}).values():
+                store = getattr(each, "_text_debounce_store", None)
+                state = store().get(session_key) if callable(store) else None
+                if getattr(state, "event", None) is event:
+                    return True
+        return False
 
     def _startup_should_abort(self) -> bool:
         return self._restart_requested or self._draining or self._shutdown_event.is_set()
@@ -988,11 +1321,15 @@ class GatewayStartupMixin:
             logger.warning("Crash-left managed /acp turn on %s: not resumed, its answer not redelivered", key)
             with _log_suppressed(logging.WARNING, "Managed marker cleanup failed: %s"):
                 await self.async_session_store.clear_turn_active(key, token)
+        # A marker whose turn a stored owner message answers for stays with that record.
+        inbound = {}
+        with _log_suppressed(logging.WARNING, "Reading the stored messages' turn markers failed: %s"):
+            inbound = await self._inbound_turn_markers()
         with _log_suppressed(logging.WARNING, "Crash-left reply recovery on startup failed: %s"):
-            ledgered += await self._ledger_crash_left_replies(max_age, held=held)
+            ledgered += await self._ledger_crash_left_replies(max_age, held={**held, **inbound})
         with _log_suppressed(logging.WARNING, "Exact active-turn recovery on startup failed: %s"):
             resumed = await self.async_session_store.recover_interrupted_turns(
-                max_age_seconds=max_age, hold_tokens=frozenset(held))
+                max_age_seconds=max_age, hold_tokens=frozenset(held) | frozenset(inbound))
         return resumed, ledgered
 
     async def _ledger_managed_chain_followup(self, key: str, token: str) -> bool:
@@ -1086,12 +1423,15 @@ class GatewayStartupMixin:
 
     def _crash_left_reply(
         self, history: list, started: float, origin, *, silence_decision=None, active_token=None,
+        keep_media: bool = False,
     ) -> Optional[str]:
         """What a crash-left turn owes, judged as live delivery would have: ``None`` when it never
         persisted a final reply after *started*; ``""`` when nothing would have been presented (a
         silence marker on a machinery turn or on a turn the adapter reported as not addressed to the
         bot, a muted diagnostic wake); else the text to send, with any other bare silence marker
-        replaced by the same notice the live path sends."""
+        replaced by the same notice the live path sends. With ``keep_media`` the reply as stored, its
+        ``MEDIA:`` directives in place: an answer that is only an attachment is still an answer (its
+        components are read from it, ``_stored_answer_parts``)."""
         from gateway.platforms.base import _strip_media_directives
         from gateway.response_filters import (
             is_intentional_silence_response, is_machinery_display_kind, silence_allowed,
@@ -1126,7 +1466,8 @@ class GatewayStartupMixin:
                 allow_silence=proven_silent, agent_result={})
             return "" if silent_ok else _unexpected_silence_reply()
         reply = strip_trailing_silence_marker(last["content"])
-        return _strip_media_directives(_sanitize_gateway_final_response(origin.platform, reply)).strip() or None
+        presented = _sanitize_gateway_final_response(origin.platform, reply)
+        return (presented if keep_media else _strip_media_directives(presented)).strip() or None
 
     @staticmethod
     def _start_hosted_room_worker_sync():
@@ -1500,6 +1841,11 @@ class GatewayStartupMixin:
         with _log_suppressed(logging.WARNING, "Could not restore async delegation completions: %s"):
             from tools.async_delegation import restore_undelivered_completions
             restore_undelivered_completions(process_registry.completion_queue)
+        # A stored message whose answer is already in the transcript owes that answer through the
+        # delivery ledger, keyed by its record: first, so the marker recovery below finds the reply
+        # already ledgered instead of owing it a second time, and the boot sweep delivers it.
+        with _log_suppressed(logging.WARNING, "Answered inbound record recovery failed", exc_info=True):
+            await self._ledger_answered_inbound_records()
         # Recover the turns the last process left marked (in flight, or reply not yet ledgered).
         # SKIP after a clean exit — the previous process already drained.
         _clean_marker = _hermes_home / ".clean_shutdown"

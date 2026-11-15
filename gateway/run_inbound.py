@@ -51,6 +51,11 @@ logger = logging.getLogger("gateway.run")
 # ``RelayMediaClient.download`` temp-file prefix: the rest of such a basename is random, not a name.
 _RELAY_MEDIA_PREFIX = "relay_media_"
 _UNKNOWN_ATTACHMENT_NAME = "(original filename unknown)"
+# Explicit ends of an owner message that owe no reply (the settlement boundary, _settle_inbound_records):
+# a turn that completed with nothing to send, and a message no turn will answer (refused, a command,
+# dropped from its queue by /stop, /new or /reset). Never derived from a failed or empty lookup.
+INBOUND_NO_REPLY = "inbound:no_reply"
+INBOUND_DROPPED = "inbound:dropped"
 
 
 def discord_triggering_note(message_id: Any) -> str:
@@ -742,6 +747,7 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         if steered:
             self._fold_into_running_turn(running_agent, _quick_key, event)
             logger.debug("PRIORITY steer for session %s", _quick_key)
+            self._carry_steered_inbound(event, _quick_key)  # the running turn now answers for it
             return
         logger.debug("PRIORITY steer-fallback-to-queue for session %s", _quick_key)
         self._queue_or_replace_pending_event(_quick_key, event)
@@ -1282,7 +1288,33 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         # A failed admit stays the authority's answer (refusal notice or turn error), never a
         # pending legacy turn: that would run unadmitted, outside the FIFO's order.
         note_busy_admitting(event)
+        self._hand_inbound_records_to_authority(event)
         return True, await admit_message(authority, event)
+
+    def _hand_inbound_records_to_authority(self, event: MessageEvent) -> None:
+        """The inbound record stored on arrival holds the message only until the session authority's
+        FIFO commits it: from that commit on, the admission row is its durable copy and the FIFO owns
+        what a restart does with it (a turn lost mid-run pauses for /discard, never re-runs). The record
+        then goes, so a restart cannot run the message a second time beside the FIFO. A refused admit
+        commits nothing and keeps it for the adapter to settle as any message that left unclaimed."""
+        if not getattr(event, "_inbound_record_id", None):
+            return
+        from gateway.session_ingress import busy_commit
+        committed = busy_commit.get()
+        if committed is None:
+            # ``admit_message`` resolves this once the row is durable (any status), then clears it.
+            committed = asyncio.get_running_loop().create_future()
+            busy_commit.set(committed)
+
+        def handed(done) -> None:
+            if done.cancelled() or done.exception() is not None:
+                return
+            try:
+                self._discard_inbound_records(event)
+            except Exception:
+                logger.warning("Releasing the inbound record of an admitted message failed; the next start "
+                               "settles it", exc_info=True)
+        committed.add_done_callback(handed)
 
     def _hm_acp_classify(
         self, event: MessageEvent, source: SessionSource, is_internal: bool,
@@ -1402,15 +1434,30 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         if _refused:
             return _refusal
 
+        # The adapter stored the owner message when it arrived (it keeps the record while queued); one
+        # that reaches this turn another way is stored here, off the loop, before the claim below. From the claim
+        # until its reply is proven delivered the inbound record is the copy that outlives a restart.
+        # Internal events and /acp tasks get none (neither is re-run as owner input), and neither does a
+        # turn no adapter delivers (``_turn_marker_handoff`` unset: a nested /retry, a direct caller):
+        # only an adapter's delivery can prove its reply delivered (_settle_inbound).
+        if (not is_internal and not _acp_managed and not getattr(_incoming, "_inbound_record_id", None)
+                and getattr(_incoming, "_turn_marker_handoff", False)
+                and not await self._store_inbound_record(_incoming, _quick_key)):
+            return self._INBOUND_RECORD_REFUSED
+        if not _acp_managed and _reservation is None:
+            # An orphan the rescue below will run as this turn is durable before the claim, too. If its
+            # record cannot be written nothing is claimed: the orphan stays queued and the owner is told.
+            _orphan_ahead = self._peek_orphaned_fifo(event, source, _quick_key)
+            if (_orphan_ahead is not None and not getattr(_orphan_ahead, "internal", False)
+                    and not getattr(_orphan_ahead, "_inbound_record_id", None)
+                    and not await self._store_inbound_record(_orphan_ahead, _quick_key)):
+                return self._INBOUND_RECORD_REFUSED
         if _reservation is None and not _acp_managed and self._queues_behind_peer_turn(event, _quick_key):
             # A canonical peer turn was admitted during the awaits above: claiming now would overwrite
             # its running slot and generation and fail its answer (canonical_turn_interrupted).
             return self._queue_behind_peer_turn(event, _quick_key)
-        # The owner message is on disk before the queue gives it up and the session is claimed: from
-        # here until its turn ends, its inbound record is the copy that outlives a restart. Internal
-        # events and /acp tasks get none (neither is re-run as owner input).
-        if not is_internal and not _acp_managed and not self._store_inbound_record(_incoming, _quick_key):
-            return self._INBOUND_RECORD_REFUSED
+        if getattr(_incoming, "_inbound_record_id", None):
+            _incoming._inbound_record_claimed = True  # its turn settles the record from here on
         self._take_queued_event_for_claim(_incoming, _quick_key, _reservation)
 
         # Claim this session before any await: many awaits sit between here and _run_agent
@@ -1420,7 +1467,7 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         if _limit_message is not None:
             logger.info("Rejecting new active session %s: max_concurrent_sessions reached", _quick_key)
             self._hm_acp_not_run(event)
-            self._settle_inbound_record(_incoming, _quick_key, completed=True)
+            self._settle_inbound_record(_incoming, _quick_key, completed=True, delivery=_incoming)
             return _limit_message
 
         _settled_event = _incoming  # whose inbound record this turn settles when it ends
@@ -1428,10 +1475,28 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
             _before_rescue = event
             event, source, is_internal = self._hm_rescue_orphaned_fifo(event, source, is_internal, _quick_key)
             if event is not _before_rescue:
-                # The orphan runs as this turn; the incoming message waits in the FIFO with its record.
+                # The orphan runs as this turn (stored before the claim); the incoming message waits in
+                # the FIFO with its record.
                 _settled_event = event
-                if not is_internal:
-                    self._store_inbound_record(event, _quick_key)  # best effort: it was only in memory
+                if getattr(event, "_inbound_record_id", None):
+                    event._inbound_record_claimed = True
+        # The transcript's user row for this turn names its record and the records folded into it before
+        # the turn, which is how a restart tells them answered (gateway/run_startup.py,
+        # _inbound_record_answer). The turn's reply is owed under the record the row names and the run
+        # the record admitted (fixed in the record before admission: gateway/run_startup.py,
+        # _allocate_inbound_run), or under a chained follow-up's when the turn ends on one (run_turn.py,
+        # _adopt_queued_terminal). Both are fixed here, before the turn's hooks, its execution and any
+        # error reply, so every reply of this run (an error notice too) is owed under this run.
+        from gateway.delivery_ledger import inbound_answer_ref
+        event._inbound_row_id = getattr(_settled_event, "_inbound_record_id", None)
+        event._inbound_row_absorbed = list(getattr(_settled_event, "_inbound_carried", ()))
+        # A rewritten event (a pre-dispatch hook) has none of these private attributes, so they are
+        # carried over from the event whose record this turn settles.
+        event._inbound_run = getattr(_settled_event, "_inbound_run", 0)
+        event._inbound_answer_ref = event._inbound_row_ref = (
+            inbound_answer_ref(event._inbound_row_id, event._inbound_run) if event._inbound_row_id else None)
+        event._inbound_reply_kind = None  # the run's answer unless the turn says its reply is a notice
+        event._inbound_answer_stored = False  # set by the turn once its run has produced its answer
 
         _claim_state = self._session_state(_quick_key)
         if _active_session_lease is not None:
@@ -1479,23 +1544,47 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
             # One-shot restore (/moa, /model --once) must run on EVERY exit path (success,
             # exception, interrupt); the generation guard makes a displaced turn's finalizer a no-op.
             self._restore_pending_one_turn_model_override(_quick_key, _run_generation)
-            # Record before marker: a death between the two leaves the marker, whose recovery
-            # already covers a turn that ended (gateway/run_startup.py, _recover_unclean_sessions).
-            self._settle_inbound_record(_settled_event, _quick_key, completed=_turn_ended)
-            # SIGKILL/OOM skips finally, leaving the durable marker for the next unclean startup's
-            # recovery pass. A turn the adapter delivers hands its marker to that lifecycle, which
-            # clears it only once the reply is in the delivery ledger (else a kill in between
-            # left neither marker nor ledger row and the persisted reply was never sent).
-            if not getattr(event, "_turn_marker_handoff", False):
-                await self._clear_durable_active_turn(event)
-            # Release only this turn's generation. Eviction may immediately admit a replacement
-            # through the cold path; an unconditional release here would then clear the replacement
-            # sentinel/agent and lease. Reset/stop release their stale slot before installing a
-            # successor, preserving reset-zombie cleanup without granting gen-N successor authority.
-            self._release_running_agent_state(_quick_key, run_generation=_run_generation)
-            # Turn lease is keyed by (routing key, run generation) so this unwind can only free
-            # the lease its own turn acquired, never a newer turn's.
-            self._release_turn_lease(_quick_key, _run_generation)
+            try:
+                # The adapter ledgers the reply under the record and run it answers, and its records
+                # and marker go only once that obligation reads back delivered (platforms/base.py,
+                # _release_turn_marker, through _settle_inbound).
+                _incoming._inbound_ledger_ref = getattr(event, "_inbound_answer_ref", None)
+                # Whether that reply is the run's answer or a notice sent instead (run_turn.py): each is
+                # owed under its own obligation (delivery_ledger.REPLY).
+                _incoming._inbound_reply_kind = getattr(event, "_inbound_reply_kind", None)
+                _incoming._inbound_answer_stored = bool(getattr(event, "_inbound_answer_stored", False))
+                if event is not _incoming:
+                    _incoming._inbound_outcome = getattr(event, "_inbound_outcome", None)
+                    _incoming._inbound_streamed_sent = getattr(event, "_inbound_streamed_sent", False)
+                _kept = self._settle_inbound_record(_settled_event, _quick_key, completed=_turn_ended,
+                                                    also=event, delivery=_incoming)
+                # A run whose records stay for the next process (a restart cut it short) did not end its
+                # message: what the adapter still sends for it (an interruption notice) is stored as that
+                # run's reply, marked so, and the next start lets the transcript decide whether the run
+                # answered (gateway/run_startup.py, _owe_stored_answer).
+                _incoming._inbound_cut_short = bool(_kept)
+                # SIGKILL/OOM skips finally, leaving the durable marker for the next unclean
+                # startup's recovery pass. A turn the adapter delivers hands its marker to that
+                # lifecycle, which clears it only once the reply is proven delivered (else a kill in
+                # between left neither marker nor ledger row and the persisted reply was never sent).
+                # A turn whose records stay keeps its marker with them.
+                if _kept:
+                    self._let_go_of_turn_marker(event)
+                elif not getattr(event, "_turn_marker_handoff", False):
+                    await self._clear_durable_active_turn(event)
+            finally:
+                # A cancellation landing in the await above (/stop or shutdown while the marker CAS
+                # waits on state.db) must not skip these synchronous releases, or the slot stays busy
+                # and every routing key on this session_id times out on the still-held lease.
+                # Release only this turn's generation. Eviction may immediately admit a replacement
+                # through the cold path; an unconditional release here would then clear the
+                # replacement sentinel/agent and lease. Reset/stop release their stale slot before
+                # installing a successor, preserving reset-zombie cleanup without granting gen-N
+                # successor authority.
+                self._release_running_agent_state(_quick_key, run_generation=_run_generation)
+                # Turn lease is keyed by (routing key, run generation) so this unwind can only free
+                # the lease its own turn acquired, never a newer turn's.
+                self._release_turn_lease(_quick_key, _run_generation)
 
     _INBOUND_RECORD_REFUSED = (
         "⚠️ This message could not be saved for recovery, so it was not processed. Please send it again.")
@@ -1508,11 +1597,13 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
             live = self.__dict__["_inbound_records_live"] = set()
         return live
 
-    def _store_inbound_record(self, event: MessageEvent, session_key: str) -> bool:
+    async def _store_inbound_record(self, event: MessageEvent, session_key: str) -> bool:
         """Durably store an owner message's inbound record (gateway/shutdown_flush.py): its full event,
-        session key and receiving bot. Synchronous, just before its turn takes it from the queue and
-        claims the session; a re-admitted message keeps its recovery id and arrival order. False when it
-        could not be written, so the caller claims nothing."""
+        session key and receiving bot. The write (temp file, fsync, rename, directory fsync) runs on a
+        worker thread and is awaited, so the caller accepts, dequeues or claims the message only once
+        it is on disk while every other coroutine keeps running; a cancelled caller does not stop the
+        write. A stored message keeps its recovery id and arrival order when rewritten. False when it
+        could not be written: the caller then accepts and claims nothing."""
         import uuid
 
         from gateway import shutdown_flush
@@ -1525,37 +1616,195 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
             return True
         recovery_id = getattr(event, "_inbound_record_id", None) or uuid.uuid4().hex
         order = getattr(event, "_inbound_record_order", None) or shutdown_flush.next_inbound_order()
+        run = getattr(event, "_inbound_run", 0)
         try:
-            shutdown_flush.store_inbound_record(
-                event, session_key=session_key, transport_profile=transport_profile_of(event.source),
-                recovery_id=recovery_id, order=order)
+            await asyncio.to_thread(
+                shutdown_flush.store_inbound_record, event, session_key=session_key,
+                transport_profile=transport_profile_of(event.source), recovery_id=recovery_id, order=order,
+                run=run if isinstance(run, int) else 0)
         except Exception as exc:
-            logger.warning("Could not store the inbound record for %s, so its turn is refused before the "
-                           "claim: %s", session_key, exc)
+            logger.warning("Could not store the inbound record for %s, so the message is refused before "
+                           "it is accepted or claimed: %s", session_key, exc)
             return False
         event._inbound_record_id, event._inbound_record_order = recovery_id, order
-        event._inbound_record_claimed = True
+        event._inbound_record_key = session_key
         self._inbound_live_ids().add(recovery_id)
         return True
 
-    def _settle_inbound_record(self, event: Optional[MessageEvent], session_key: str, *, completed: bool) -> None:
-        """The turn holding *event*'s inbound record has ended. Cut short by a restart, the record stays
-        for the next process: the turn raised or was cancelled while the gateway drains, or it returned
-        while its session is still resume_pending (the drain marks a running session before it
-        interrupts it, and only a completed turn clears the mark). Any other end deletes it."""
+    def _settle_unclaimed_inbound(self, event: Optional[MessageEvent], *, ended: bool) -> None:
+        """A message whose record was stored on arrival left the inbound path with no turn claiming it.
+        Its record goes only when its handling is done, refused or a command (``INBOUND_DROPPED``:
+        nothing will answer it). It stays while the message waits in its queue (its own turn settles
+        it), when it was merged, replaced or steered (the absorbing turn settles it), and whenever the
+        inbound path raised or was cancelled before deciding (``ended`` False): the next start judges it."""
         recovery_id = getattr(event, "_inbound_record_id", None)
-        if not recovery_id:
+        if (not recovery_id or getattr(event, "_inbound_record_claimed", False)
+                or getattr(event, "_inbound_absorbed", False)):
             return
+        try:
+            if not ended:
+                logger.info("A message left the inbound path before a turn claimed it; its inbound record "
+                            "stays for the next process")
+                return
+            if self._event_is_queued(getattr(event, "_inbound_record_key", None) or "", event):
+                return
+            self._discard_inbound_records(event)
+        except Exception:
+            logger.warning("Settling an unclaimed inbound record failed", exc_info=True)
+
+    def _discard_inbound_records(self, event: Optional[MessageEvent]) -> None:
+        """No turn will answer *event* (dropped from its queue by /stop, /new or /reset, refused, or a
+        command): its records (its own and those folded into it) are settled as ``INBOUND_DROPPED``,
+        and the event lets go of them."""
+        from gateway import shutdown_flush
+        if (self._settle_inbound_records(shutdown_flush.inbound_record_ids(event), INBOUND_DROPPED)
+                and event is not None):
+            event._inbound_record_id = event._inbound_record_order = None
+            event._inbound_carried = []
+
+    # ── The settlement boundary ──────────────────────────────────────────────────────────────────────
+    # The only code that deletes an owner message's inbound record (and, for its turn, the active-turn
+    # marker) is _settle_inbound_records / _settle_inbound below, and only on positive proof: every
+    # component the reply of that exact input, run and destination requires (its text and each
+    # attachment, stored before the first send: delivery_ledger.record_components) reads back
+    # ``delivered`` in the delivery ledger, or the caller states an explicit end that owes nothing
+    # (``INBOUND_NO_REPLY``, ``INBOUND_DROPPED``). Anything else keeps both: a reply not yet delivered,
+    # a partial delivery, no stored components, a failed lookup, an exception. The adapter's final, the
+    # in-band first response, the streamed final and the next start (gateway/run_startup.py,
+    # _settle_stored_inbound) all settle through this one check.
+
+    def _inbound_release_proven(self, proof: Any) -> Optional[bool]:
+        """True when *proof* allows releasing the records it settles; False when it does not; None when
+        the ledger could not be read (never taken as either). *proof* is an explicit end
+        (``INBOUND_NO_REPLY``, ``INBOUND_DROPPED``) or a ``delivery_ledger.InboundObligation``, decided
+        by ``delivery_ledger.inbound_completion`` alone: only ``COMPLETE`` releases (every component of
+        the run's answer, or of the notice that terminated the message, delivered; never a notice a
+        restart cut short, a missing attachment or an expired text). With the delivery ledger off
+        nothing can be read back, so this process's own sends of every component of the reply
+        (``sent``) are the proof."""
+        from gateway.delivery_ledger import COMPLETE, InboundObligation, inbound_completion, ledger_enabled
+        if isinstance(proof, str) and proof in (INBOUND_NO_REPLY, INBOUND_DROPPED):
+            return True
+        if not isinstance(proof, InboundObligation):
+            return False
+        try:
+            if not ledger_enabled():
+                return bool(proof.sent)
+            return inbound_completion(proof)[0] == COMPLETE
+        except Exception:
+            logger.warning("Reading the delivery obligation of an inbound record failed; the record stays",
+                           exc_info=True)
+            return None
+
+    def _settle_inbound_records(self, record_ids: Any, proof: Any) -> Optional[bool]:
+        """Delete the inbound records *record_ids* when *proof* holds (``_inbound_release_proven``).
+        True when every record is gone; False when the proof does not hold; None when it could not be
+        read, or held but a delete failed (the records left stay for the next start, which settles
+        them the same way). Reads the ledger inline: callers on the event loop pass only explicit ends,
+        or use ``_settle_inbound``."""
+        from gateway import shutdown_flush
+        ids = [rid for rid in dict.fromkeys(record_ids or ()) if isinstance(rid, str) and rid]
+        if not ids:
+            return False
+        proven = self._inbound_release_proven(proof)
+        if not proven:
+            return proven
+        return True if all([shutdown_flush.discard_inbound_record(rid) for rid in ids]) else None
+
+    async def _settle_inbound(self, record_ids: Any, proof: Any, *,
+                              marker_event: Optional[MessageEvent] = None) -> Optional[bool]:
+        """``_settle_inbound_records`` off the event loop, then, when every record is gone, the turn's
+        active-turn marker (*marker_event*'s; else one the startup recovery held for these records,
+        gateway/run_startup.py, _inbound_turn_markers)."""
+        record_ids = list(record_ids or ())
+        settled = await asyncio.to_thread(self._settle_inbound_records, record_ids, proof)
+        if not settled:
+            return settled
+        if marker_event is not None:
+            await self._clear_durable_active_turn(marker_event)
+        for recovery_id in record_ids:
+            held = self._inbound_held_markers().pop(recovery_id, None)
+            if held is not None:
+                with suppress(Exception):
+                    await self.async_session_store.clear_turn_active(*held)
+        return True
+
+    def _inbound_held_markers(self) -> dict:
+        """Recovery id -> (session key, marker token) of a crash-left turn marker the startup recovery
+        left in place because that record's turn left it (gateway/run_startup.py)."""
+        return self.__dict__.setdefault("_inbound_marker_holds", {})
+
+    @staticmethod
+    def _let_go_of_turn_marker(event: Optional[MessageEvent]) -> None:
+        """This process stops owning *event*'s active-turn marker without clearing it: it stays on disk
+        with the turn's inbound records for the next start."""
+        for attr in ("_gateway_active_turn_session_key", "_gateway_active_turn_token"):
+            with suppress(AttributeError):
+                delattr(event, attr)
+
+    def _carry_steered_inbound(self, event: MessageEvent, session_key: str) -> None:
+        """*event* was steered or redirected into the running turn: its record stays until that turn
+        settles it (gateway/shutdown_flush.py, carry_inbound_records)."""
+        from gateway import shutdown_flush
+        state = self._peek_session_state(session_key)
+        shutdown_flush.carry_inbound_records(getattr(getattr(state, "turn", None), "event", None), event)
+
+    def _peek_orphaned_fifo(self, event: MessageEvent, source: SessionSource, session_key: str):
+        """The orphan ``_hm_rescue_orphaned_fifo`` would run as this turn, without taking it."""
+        try:
+            adapter = self._delivery_adapter_for(source)
+            overflow = self._overflow_queue(session_key)
+            slot = getattr(adapter, "_pending_messages", None)
+            if (adapter is None or not overflow or getattr(event, "internal", False) or event.get_command()
+                    or not isinstance(slot, dict) or slot.get(session_key)):
+                return None
+            return overflow[0]
+        except Exception:
+            return None
+
+    def _settle_inbound_record(self, event: Optional[MessageEvent], session_key: str, *, completed: bool,
+                               also: Optional[MessageEvent] = None,
+                               delivery: Optional[MessageEvent] = None) -> bool:
+        """The turn holding *event*'s inbound record (and the records folded into it or into *also*, the
+        turn's own event) has ended. A turn that returned to an adapter that delivers its reply
+        (*delivery*, the adapter's event, handed the turn marker) hands its records to that delivery,
+        grouped by the answer each group is owed (``_inbound_settle_groups``: this turn's row, and each
+        follow-up the turn ran in-band, gateway/run_turn.py): the delivery settles each group through
+        the boundary once its own answer is proven delivered (platforms/base.py, _release_turn_marker).
+        Every other end deletes nothing: a turn that raised or was cancelled, one a restart cut short (it
+        raised while the gateway drains, or returned while its session is still resume_pending), and
+        one no adapter delivers. Their records stay for the next start, which delivers the stored
+        answer or runs the message again. Returns True when records were left on disk unsettled (the
+        caller then keeps the turn marker too), False when there were none or they were handed on."""
+        from gateway import shutdown_flush
+        events = [e for e in (event, also) if e is not None
+                  and (shutdown_flush.inbound_record_ids(e) or getattr(e, "_inbound_groups", None))]
+        if not events or (also is event and len(events) > 1):
+            events = events[:1]
+        if not events:
+            return False
         try:
             if self._draining and not (completed and not self._resume_still_pending(session_key)):
                 logger.info("A restart cut the turn on %s short; its inbound record stays for the next "
                             "process", session_key)
-                return
-            from gateway import shutdown_flush
-            shutdown_flush.discard_inbound_record(recovery_id)
-            event._inbound_record_id = event._inbound_record_order = None
+                return True
+            if not (completed and delivery is not None and getattr(delivery, "_turn_marker_handoff", False)):
+                logger.info("The turn on %s ended without a delivery that can prove its reply; its inbound "
+                            "record stays for the next process", session_key)
+                return True
+            own = [rid for each in events for rid in shutdown_flush.inbound_record_ids(each)]
+            row_ref = getattr(also if also is not None else event, "_inbound_row_ref", None)
+            groups = [(row_ref, own)] if own else []
+            for each in events:
+                groups.extend(getattr(each, "_inbound_groups", None) or ())
+                each._inbound_groups = []
+                each._inbound_record_id = each._inbound_record_order = None
+                each._inbound_carried = []
+            delivery._inbound_settle_groups = [*(getattr(delivery, "_inbound_settle_groups", None) or ()), *groups]
+            return False
         except Exception:
-            logger.warning("Settling the inbound record of %s failed", session_key, exc_info=True)
+            logger.warning("Settling the inbound record of %s failed; it stays", session_key, exc_info=True)
+            return True
 
     def _resume_still_pending(self, session_key: str) -> bool:
         try:
