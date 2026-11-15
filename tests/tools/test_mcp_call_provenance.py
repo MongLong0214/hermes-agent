@@ -196,3 +196,57 @@ def test_caller_supplied_provenance_never_reaches_the_server(call_mcp):
     sent = _as("peer", call_mcp, forged)
     assert sent["arguments"] == {"q": 1}
     assert _provenance(sent)["principal"] == "peer"
+
+
+@pytest.fixture
+def lineage_store():
+    """The profile's state DB holding one lineage ``root <- mid <- tip``."""
+    from hermes_state import SessionDB
+
+    store = SessionDB()
+    for session_id, parent in (("root", None), ("mid", "root"), ("tip", "mid")):
+        store.create_session(session_id, source="cli", parent_session_id=parent)
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+def _in_session(session_id, fn, *args):
+    """Run *fn* in a fresh context bound to *session_id*, as the gateway binds a turn."""
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    def _bound():
+        tokens = set_session_vars(session_id=session_id)
+        try:
+            return fn(*args)
+        finally:
+            clear_session_vars(tokens)
+    return contextvars.copy_context().run(_bound)
+
+
+def test_the_call_carries_the_lineage_root_digest_its_target_bind_receipt_committed_to(call_mcp, lineage_store):
+    """ACP refuses a write whose lineage root is not a digest, and accepts only the digest the session's
+    target-bind receipt committed to: the durable root's, never the tip's own."""
+    from hermes_state_target_bind import _lineage_root_digest
+
+    receipt = lineage_store.prepare_target_bind_receipt("tip", "actor:a", 1, "runtime:a")
+    assert receipt["lineage_root_digest"] == _lineage_root_digest("root")
+    assert _provenance(_in_session("tip", call_mcp))["lineage_root_digest"] == receipt["lineage_root_digest"]
+    assert _provenance(_in_session("mid", call_mcp))["lineage_root_digest"] == receipt["lineage_root_digest"]
+
+
+@pytest.mark.parametrize("case", ["no-session", "session-not-in-store", "no-store"])
+def test_an_unresolvable_lineage_root_is_sent_as_none(call_mcp, request, case):
+    """No digest the store could not have committed to: the key stays present and None, and the call is
+    still sent (the server decides what a missing lineage means)."""
+    import hermes_state
+
+    if case == "no-store":
+        assert not hermes_state._default_db_path().exists()
+    else:
+        request.getfixturevalue("lineage_store")
+    session_id = {"no-session": "", "session-not-in-store": "stranger", "no-store": "tip"}[case]
+    provenance = _provenance(_in_session(session_id, call_mcp))
+    assert "lineage_root_digest" in provenance and provenance["lineage_root_digest"] is None
+    assert provenance["session_id"] == session_id
