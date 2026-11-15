@@ -331,10 +331,10 @@ def record_notice_obligation(*, obligation_id: str, session_key: str, platform: 
 def claim_notice_obligation(obligation_id: str, now: Optional[float] = None) -> Optional[dict[str, Any]]:
     """Claim a notice reply for one send, the way the sweeps claim theirs: 'attempting', owned by this
     process, ``attempts`` bumped. Returns the claimed row; ``{"not_before": t}`` for a refused send whose
-    retry is not due yet (a dead owner's such row is adopted first, so this process's timer owns it); None
-    when nothing is owed now (delivered, blocked, abandoned, a dead chat, the attempts spent, a live
-    owner's last attempt, or a send in flight in a live process). A first send carries no marker; a
-    resend carries the one that says why it may be a duplicate."""
+    retry is not due yet (a row whose owner incarnation is gone is adopted first, so this process's timer
+    owns it); None when nothing is owed now (delivered, blocked, abandoned, a dead chat, the attempts
+    spent, a live owner's last attempt, or a send in flight in a live process). A first send carries no
+    marker; a resend carries the one that says why it may be a duplicate."""
     now, (pid, started) = now if now is not None else time.time(), _owner_stamp()
     with _DB_LOCK, _transaction() as conn:
         row = conn.execute(
@@ -366,10 +366,14 @@ def claim_notice_obligation(obligation_id: str, now: Optional[float] = None) -> 
             if due is None:
                 return None
             if now < due:
-                if not alive:
+                if not alive and started is not None and owner_started_at is not None:
                     # Adopted as ``sweep_recoverable`` adopts its flood rows: no attempt spent, state, error
                     # and deadline kept. ``pending_retries`` lists only this process's rows, so a row left
                     # to its dead owner would arm a timer that finds nothing and wait for another restart.
+                    # Only between two incarnations (pid + process start), the stamp ``pending_retries``
+                    # matches: without them the owner's death and this claim rest on the PID alone, and a
+                    # PID-only stamp reads as a live owner to the next restart on that PID. Not adopted, the
+                    # row is still claimed once its wait has passed, by whichever recovery point comes first.
                     conn.execute(
                         """UPDATE delivery_obligations SET owner_pid=?, owner_started_at=?
                            WHERE obligation_id=? AND state='failed' AND attempts=?

@@ -11,10 +11,12 @@ unless a test says otherwise.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
 import os
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +25,7 @@ from gateway import acp_daemon_notice as notices
 from gateway import acp_managed_ingress as ingress
 from gateway import acp_turn_receipts as receipts
 from gateway import delivery_ledger
+from gateway import status as gateway_status
 from gateway.canonical_surface import CanonicalTurnResult
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter, _api_request_profile
@@ -153,11 +156,12 @@ def destination(gw, **changes):
             "process_started_at": _process_started_at(pid), **changes}
 
 
-def notification_text(message_id="msg-1", origin=None, *, result="CTO result: done"):
+def notification_text(message_id="msg-1", origin=None, *, result="CTO result: done", ensure_ascii=True):
     payload = {"notification": "READY_FOR_CEO_REVIEW", "runId": "run-1", "goal": result}
     if origin is not False:
         payload["origin"] = origin or {"turn_request_id": "turn-1", "update_id": "901"}
-    body = json.dumps({"messageId": message_id, "kind": "CEO_NOTIFICATION", "payload": payload})
+    body = json.dumps({"messageId": message_id, "kind": "CEO_NOTIFICATION", "payload": payload},
+                      ensure_ascii=ensure_ascii)
     return f"ACP notification {message_id} part 1/1: {body}"
 
 
@@ -435,40 +439,182 @@ def test_a_reply_owed_when_the_process_died_is_sent_by_startup_recovery(ceo, mon
     assert ceo.post(body)[1]["delivery"] == {"state": "delivered"} and len(ceo.bot.calls) == 2
 
 
-def test_a_restart_inside_a_flood_wait_leaves_the_reply_to_the_new_processs_timer(ceo, monkeypatch):
-    """The process whose reply Telegram refused for 120 s dies inside the wait. Startup recovery adopts
-    the row without spending an attempt; the redelivery timer it arms sends it once the wait has passed."""
-    ceo.bot.refusals.append(FloodWait(120))
+# A process's incarnation is its (pid, process start) stamp, the one ``_owner_alive`` judges. A dead
+# owner is a recorded incarnation that no longer runs: its pid is free, or held by another process.
+_FREE_PID = 999_999_998
+
+
+def _incarnation(pid):
+    started = delivery_ledger._start_time(pid)
+    assert started is not None, "these tests need readable process start times"
+    return pid, started
+
+
+def gone_owner(how):
+    """An owner stamp whose process is not running any more."""
+    if how == "pid_free":
+        return _FREE_PID, _incarnation(os.getpid())[1]
+    pid = os.getpid() if how == "pid_reused_by_this_restart" else os.getppid()
+    return pid, _incarnation(pid)[1] - 100_000  # an earlier process on the same pid
+
+
+def set_owner(db, oid, stamp):
+    with db._lock:
+        db._conn.execute("UPDATE delivery_obligations SET owner_pid = ?, owner_started_at = ? WHERE obligation_id = ?",
+                         (*stamp, oid))
+
+
+def owner_row(db, oid):
+    """(owner_pid, owner_started_at, state, attempts) of one ledger row."""
+    [row] = db._read_all("SELECT owner_pid, owner_started_at, state, attempts FROM delivery_obligations "
+                         "WHERE obligation_id = ?", (oid,))
+    return tuple(row)
+
+
+def flood_refused(ceo, seconds=120):
+    """A notice whose reply Telegram refused for ``seconds``: its ledger row, owned by this process."""
+    ceo.bot.refusals.append(FloodWait(seconds))
     assert ceo.post(signed(ceo.gw))[1]["delivery"] == {"state": "owed"}
     [(oid, *_)] = notice_rows(ceo.db)
-    assert ledger_row(ceo.db, oid) == ("failed", "flood_control:120")
-    with ceo.db._lock:  # the process that owned the row is gone
-        ceo.db._conn.execute("UPDATE delivery_obligations SET owner_pid = NULL, owner_started_at = NULL "
-                             "WHERE obligation_id = ?", (oid,))
+    assert ledger_row(ceo.db, oid) == ("failed", f"flood_control:{seconds}")
+    return oid
+
+
+def restarted(ceo, monkeypatch):
     monkeypatch.setattr(ingress, "_PROCESS_OWNER", None)
     monkeypatch.setattr(ceo.runner, "_running", True)
     monkeypatch.setattr(delivery_ledger, "FLOOD_RETRY_SLACK_SECONDS", 0.0)
-    timer = ("telegram", "default")
 
-    async def restart_then_wait_out_the_flood():
+
+_TIMER = ("telegram", "default")
+
+
+def restart_then_wait_out_the_flood(ceo, oid):
+    """Startup redelivery, then the platform's 120 s pass and the redelivery timer runs. Answers what was
+    true inside the wait: (sends, attempts, row, this process's timer armed, ``pending_retries``)."""
+
+    async def run():
         await ceo.runner._redeliver_pending_obligations()
-        [(attempts,)] = ceo.db._read_all("SELECT attempts FROM delivery_obligations WHERE obligation_id = ?",
-                                         (oid,))
-        during_wait = (len(ceo.bot.calls), attempts, ledger_row(ceo.db, oid),
-                       timer in getattr(ceo.runner, "_flood_redelivery_tasks", {}),
+        during_wait = (len(ceo.bot.calls), owner_row(ceo.db, oid)[3], ledger_row(ceo.db, oid),
+                       _TIMER in getattr(ceo.runner, "_flood_redelivery_tasks", {}),
                        [(r["platform"], r["profile"]) for r in delivery_ledger.pending_retries()])
         age(ceo.db, oid, 125)  # the platform's 120 s have passed
         ceo.runner._schedule_flood_redelivery(Platform.TELEGRAM)  # its deadline moved: the timer re-reads it
         await asyncio.gather(*getattr(ceo.runner, "_flood_redelivery_tasks", {}).values())
         return during_wait
 
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("how", ["pid_free", "pid_reused_by_this_restart", "pid_reused_by_an_unrelated_process"])
+def test_a_restart_inside_a_flood_wait_leaves_the_reply_to_the_new_processs_timer(ceo, monkeypatch, how):
+    """The process whose reply Telegram refused for 120 s dies inside the wait; its pid is free, or another
+    live process now holds it under a later start time. Startup recovery adopts the row without spending
+    an attempt; the redelivery timer it arms sends it once the wait has passed, and only then."""
+    oid = flood_refused(ceo)
+    set_owner(ceo.db, oid, gone_owner(how))
+    restarted(ceo, monkeypatch)
+
     # Nothing sent at startup, no attempt spent, and this process's timer is the one waiting for it.
-    assert asyncio.run(restart_then_wait_out_the_flood()) == \
-        (1, 1, ("failed", "flood_control:120"), True, [timer])
+    assert restart_then_wait_out_the_flood(ceo, oid) == (1, 1, ("failed", "flood_control:120"), True, [_TIMER])
     assert ledger_row(ceo.db, oid) == ("delivered", None)
     assert replies(ceo.bot) == [(55, "answer #1"), (55, delivery_ledger.FLOOD_MARKER + "answer #1")]
     assert ceo.bot.calls[1]["allow_sending_without_reply"] is False
     assert len(ceo.turns) == 1
+
+
+def test_a_restart_inside_a_flood_wait_never_takes_the_reply_from_its_live_owner(ceo, monkeypatch):
+    """The refusing process is still running (same pid, same start): a restart elsewhere neither adopts
+    nor sends its row. Once the wait has passed the owner's own timer claims it, and this process's
+    recovery then sends nothing: one resend, the owner's."""
+    oid = flood_refused(ceo)
+    live = _incarnation(os.getppid())  # the owner, a running process that is not this one
+    set_owner(ceo.db, oid, live)
+    restarted(ceo, monkeypatch)
+
+    asyncio.run(ceo.runner._redeliver_pending_obligations())
+
+    assert owner_row(ceo.db, oid) == (*live, "failed", 1)
+    assert delivery_ledger.pending_retries() == [] and len(ceo.bot.calls) == 1
+    age(ceo.db, oid, 125)
+    with monkeypatch.context() as owner:  # the owner's redelivery timer
+        owner.setattr(delivery_ledger, "_owner_stamp", lambda: live)
+        assert delivery_ledger.claim_notice_obligation(oid)["attempts"] == 2
+    recover(ceo.runner)
+    assert owner_row(ceo.db, oid) == (*live, "attempting", 2) and len(ceo.bot.calls) == 1
+
+
+def test_a_restart_that_cannot_read_process_start_times_never_adopts_by_pid_alone(ceo, monkeypatch):
+    """With start times unreadable, the dead owner's death and this process's claim both come down to the
+    PID: the restart leaves the row with its owner and still sends nothing inside the wait. The next
+    restart, on the same pid but able to read its start, adopts it and its timer sends it once. A
+    PID-only stamp would have read to that restart as a live owner holding the row."""
+    oid = flood_refused(ceo)
+    gone = gone_owner("pid_free")
+    set_owner(ceo.db, oid, gone)
+    restarted(ceo, monkeypatch)
+    with monkeypatch.context() as blind:
+        blind.setattr(gateway_status, "get_process_start_time", lambda pid: None)
+        asyncio.run(ceo.runner._redeliver_pending_obligations())
+
+    assert owner_row(ceo.db, oid) == (*gone, "failed", 1) and len(ceo.bot.calls) == 1
+
+    monkeypatch.setattr(ingress, "_PROCESS_OWNER", None)  # the next restart
+    assert restart_then_wait_out_the_flood(ceo, oid) == (1, 1, ("failed", "flood_control:120"), True, [_TIMER])
+    assert ledger_row(ceo.db, oid) == ("delivered", None)
+    assert replies(ceo.bot) == [(55, "answer #1"), (55, delivery_ledger.FLOOD_MARKER + "answer #1")]
+
+
+def test_two_restarts_racing_for_a_flood_row_adopt_it_once_and_claim_its_send_once(ceo, monkeypatch):
+    """Two live processes (no shared lock: each holds only its own) recover the dead owner's row at once,
+    both reading it before either writes: one adopts it, neither sends inside the wait, and once the
+    wait has passed exactly one of them claims the send."""
+    oid = flood_refused(ceo)
+    set_owner(ceo.db, oid, gone_owner("pid_reused_by_this_restart"))
+    [(refused_at,)] = ceo.db._read_all("SELECT updated_at FROM delivery_obligations WHERE obligation_id = ?", (oid,))
+    restarts = (_incarnation(os.getpid()), _incarnation(os.getppid()))
+    stamps = {}
+    both_read = threading.Barrier(2, timeout=10)
+    judge = delivery_ledger._owner_alive
+
+    def judged_once_both_have_read(pid, started):
+        alive = judge(pid, started)
+        both_read.wait()
+        return alive
+
+    monkeypatch.setattr(delivery_ledger, "_DB_LOCK", contextlib.nullcontext())
+    monkeypatch.setattr(delivery_ledger, "_owner_stamp", lambda: stamps[threading.get_ident()])
+    monkeypatch.setattr(delivery_ledger, "_owner_alive", judged_once_both_have_read)
+
+    def race(now):
+        results = {}
+
+        def restart(stamp):
+            stamps[threading.get_ident()] = stamp
+            results[stamp] = delivery_ledger.claim_notice_obligation(oid, now=now)
+
+        threads = [threading.Thread(target=restart, args=(stamp,)) for stamp in restarts]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        return results
+
+    def timers():
+        listed = []
+        for stamp in restarts:
+            stamps[threading.get_ident()] = stamp
+            listed += [stamp] * len(delivery_ledger.pending_retries(now=refused_at + 60))
+        return listed
+
+    due = refused_at + 120
+    assert race(refused_at + 60) == {stamp: {"not_before": due} for stamp in restarts}
+    [adopter] = timers()
+    assert owner_row(ceo.db, oid) == (*adopter, "failed", 1) and len(ceo.bot.calls) == 1
+
+    claims = [row for row in race(refused_at + 125).values() if row is not None]
+    assert [(row["attempts"], row["marker"]) for row in claims] == [(2, delivery_ledger.FLOOD_MARKER)]
+    assert owner_row(ceo.db, oid)[2:] == ("attempting", 2) and len(ceo.bot.calls) == 1
 
 
 # --- what a notice is not ---------------------------------------------------------------------------
@@ -524,6 +670,37 @@ def test_an_origin_notice_is_one_body_of_up_to_64_kib(ceo):
     assert (record(ceo.db, huge["event_id"])["state"], record(ceo.db, huge["event_id"])["reason"]) == \
         ("refused", "daemon_notice_too_large")
     assert len(ceo.turns) == 1 and len(ceo.bot.calls) == 1
+
+
+def sized_notice(gw, size, *, event_id):
+    """A signed notice whose raw body is exactly ``size`` UTF-8 bytes, its text mostly 4-byte emoji sent
+    unescaped (so it has far fewer characters than bytes)."""
+
+    def raw(pad):
+        result = "\U0001F680" * ((size - 2_000) // 4) + "x" * pad
+        text = notification_text("msg-e", result=result, ensure_ascii=False)
+        return json.dumps(signed(gw, event_id=event_id, text=text), ensure_ascii=False).encode("utf-8")
+
+    body = raw(size - len(raw(0)))
+    assert len(body) == size
+    return body
+
+
+def test_the_64_kib_bound_counts_the_utf8_bytes_of_the_signed_body(ceo):
+    """65,536 bytes of mostly 4-byte characters are one notice; one byte more is refused before any claim,
+    though its character count is a quarter of the bound."""
+    fits = sized_notice(ceo.gw, 65_536, event_id="acp-notice:" + "e" * 64)
+    over = sized_notice(ceo.gw, 65_537, event_id="acp-notice:" + "f" * 64)
+    assert len(over.decode("utf-8")) < 65_536 // 3
+
+    assert ceo.post(over) == (413, {"error": "daemon_notice_too_large", "detail": "daemon_notice_too_large"})
+    assert record(ceo.db, "acp-notice:" + "f" * 64)["state"] == "refused" and ceo.turns == []
+
+    status, answer = ceo.post(fits)
+
+    assert status == 200 and answer["delivery"] == {"state": "delivered"}
+    assert [turn.event.text for turn in ceo.turns] == [notices.LABEL + json.loads(fits)["text"]]
+    assert replies(ceo.bot) == [(55, "answer #1")]
 
 
 def test_the_events_route_still_refuses_a_notice(ceo):
