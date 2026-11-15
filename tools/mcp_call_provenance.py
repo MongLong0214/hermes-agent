@@ -44,15 +44,32 @@ def _turn_principal() -> str:
         return "peer"
 
 
+def _lineage_root_digest(session_id: str) -> Optional[str]:
+    """The digest the session's target-bind receipt commits to: its durable lineage root, resolved by the
+    target-bind store itself so the two cannot disagree. None when there is no session, or the store cannot
+    resolve one root (unreadable, session absent, malformed ancestry)."""
+    if not session_id:
+        return None
+    try:
+        from hermes_state import SessionDB
+        from hermes_state_target_bind import _lineage_root_digest as _digest, _resolve_lineage_root
+
+        with SessionDB(read_only=True) as db, db._read_ctx() as conn:
+            return _digest(_resolve_lineage_root(conn, session_id))
+    except Exception:
+        logger.debug("MCP call provenance: lineage root lookup failed for %r", session_id, exc_info=True)
+        return None
+
+
 def build_call_provenance() -> dict[str, Any]:
     """The call-time provenance block, derived only from host context. Every key is always present, so a
-    fail-closed consumer never has to read a missing key as "trust it". ``lineage_root_digest`` stays None
-    until this tree has a target-binding store to commit the digest to."""
+    fail-closed consumer never has to read a missing key as "trust it"."""
     from gateway.session_context import get_session_env
     from tools.approval_context import get_delegation_depth
 
+    session_id = get_session_env("HERMES_SESSION_ID", "")
     return {
-        "session_id": get_session_env("HERMES_SESSION_ID", ""),
+        "session_id": session_id,
         "session_key": get_session_env("HERMES_SESSION_KEY", ""),
         "platform": get_session_env("HERMES_SESSION_PLATFORM", ""),
         "chat_id": get_session_env("HERMES_SESSION_CHAT_ID", ""),
@@ -60,5 +77,5 @@ def build_call_provenance() -> dict[str, Any]:
         "parent_chat_id": get_session_env("HERMES_SESSION_PARENT_CHAT_ID", ""),
         "principal": _turn_principal(),
         "delegation_depth": get_delegation_depth(),
-        "lineage_root_digest": None,
+        "lineage_root_digest": _lineage_root_digest(session_id),
     }
