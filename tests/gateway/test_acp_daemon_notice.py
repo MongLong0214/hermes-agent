@@ -523,6 +523,33 @@ def test_a_restart_inside_a_flood_wait_leaves_the_reply_to_the_new_processs_time
     assert len(ceo.turns) == 1
 
 
+def test_a_restart_inside_a_flood_wait_adopts_a_reply_whose_absent_owner_recorded_no_start_stamp(ceo, monkeypatch):
+    """The owner's start stamp is optional (its lookup can fail at record time). An owner whose pid is
+    gone is dead whatever its stamp: the restart adopts the row, under its own full stamp, and its timer
+    sends it once the wait has passed. A pid that still runs with no recorded start is not known to be
+    gone: that row stays with its owner."""
+    oid = flood_refused(ceo)
+    set_owner(ceo.db, oid, (_FREE_PID, None))
+    restarted(ceo, monkeypatch)
+
+    assert restart_then_wait_out_the_flood(ceo, oid) == (1, 1, ("failed", "flood_control:120"), True, [_TIMER])
+    assert ledger_row(ceo.db, oid) == ("delivered", None)
+    assert replies(ceo.bot) == [(55, "answer #1"), (55, delivery_ledger.FLOOD_MARKER + "answer #1")]
+
+def test_a_restart_inside_a_flood_wait_leaves_a_running_owner_with_no_start_stamp_its_reply(ceo, monkeypatch):
+    """A recorded pid that still runs, with no recorded start, may be the very process that owns the reply:
+    nothing says it is gone, so the restart does not adopt the row."""
+    oid = flood_refused(ceo)
+    running = (os.getppid(), None)
+    set_owner(ceo.db, oid, running)
+    restarted(ceo, monkeypatch)
+
+    asyncio.run(ceo.runner._redeliver_pending_obligations())
+
+    assert owner_row(ceo.db, oid) == (*running, "failed", 1)
+    assert delivery_ledger.pending_retries() == [] and len(ceo.bot.calls) == 1
+
+
 def test_a_restart_inside_a_flood_wait_never_takes_the_reply_from_its_live_owner(ceo, monkeypatch):
     """The refusing process is still running (same pid, same start): a restart elsewhere neither adopts
     nor sends its row. Once the wait has passed the owner's own timer claims it, and this process's

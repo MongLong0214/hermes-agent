@@ -366,14 +366,17 @@ def claim_notice_obligation(obligation_id: str, now: Optional[float] = None) -> 
             if due is None:
                 return None
             if now < due:
-                if not alive and started is not None and owner_started_at is not None:
+                if not alive and started is not None:
                     # Adopted as ``sweep_recoverable`` adopts its flood rows: no attempt spent, state, error
                     # and deadline kept. ``pending_retries`` lists only this process's rows, so a row left
                     # to its dead owner would arm a timer that finds nothing and wait for another restart.
-                    # Only between two incarnations (pid + process start), the stamp ``pending_retries``
-                    # matches: without them the owner's death and this claim rest on the PID alone, and a
-                    # PID-only stamp reads as a live owner to the next restart on that PID. Not adopted, the
-                    # row is still claimed once its wait has passed, by whichever recovery point comes first.
+                    # The new stamp is always a full incarnation (pid + process start): ``pending_retries``
+                    # matches it, and a PID-only stamp reads as a live owner to the next restart on that
+                    # PID. The old owner's stamp may be partial: its start time is optional, and an owner
+                    # whose pid is gone is dead whatever it recorded (a pid that still runs reads as alive
+                    # when no start was recorded, so it never gets here). Without a start of its own this
+                    # process leaves the row; it is still claimed once its wait has passed, by whichever
+                    # recovery point comes first.
                     conn.execute(
                         """UPDATE delivery_obligations SET owner_pid=?, owner_started_at=?
                            WHERE obligation_id=? AND state='failed' AND attempts=?
