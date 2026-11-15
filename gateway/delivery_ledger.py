@@ -218,6 +218,13 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         # the same UPDATE that marks the row delivered: an /acp receipt's delivery evidence.
         add_column_if_missing(conn, "delivery_obligations", "delivered_message_ids",
                               "delivered_message_ids TEXT")
+    if "acp_notice_event_id" not in columns:
+        # U6 B1: the ACP daemon notice whose CEO answer this row replies with (gateway.acp_daemon_notice).
+        # Unique, so one notice can never own two replies; such a row also carries ``acp_update_id``,
+        # which keeps it out of the anchorless sweeps below.
+        add_column_if_missing(conn, "delivery_obligations", "acp_notice_event_id", "acp_notice_event_id TEXT")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS delivery_obligations_acp_notice_event "
+                 "ON delivery_obligations(acp_notice_event_id) WHERE acp_notice_event_id IS NOT NULL")
 
 
 def _transaction():
@@ -297,6 +304,84 @@ def record_obligation(*, obligation_id: str, session_key: str, platform: str, ch
         # Same transaction, same connection: the cron ledgers prune this way too
         # (cron/delivery_queue._prune_terminal_unlocked, cron/executions._prune_unlocked).
         _prune_unlocked(conn, now)
+
+
+def record_notice_obligation(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
+                             thread_id: Optional[str], content: str, acp_update_id: str,
+                             acp_notice_event_id: str) -> Optional[str]:
+    """Record the reply one ACP daemon notice owes (state='pending'), at most once per notice: never
+    replaced, so a repeat can neither reset a delivered row nor add a second reply. Returns the id of
+    the notice's row, this one or the one already recorded."""
+    now, (pid, started) = time.time(), _owner_stamp()
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO delivery_obligations
+               (obligation_id, session_key, platform, chat_id, thread_id,
+                content, state, attempts, created_at, updated_at,
+                owner_pid, owner_started_at, adapter_profile, acp_update_id, acp_notice_event_id)
+               VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, 'default', ?, ?)""",
+            (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
+             content, now, now, pid, started, str(acp_update_id), acp_notice_event_id))
+        row = conn.execute("SELECT obligation_id FROM delivery_obligations WHERE acp_notice_event_id = ?",
+                           (acp_notice_event_id,)).fetchone()
+        _prune_unlocked(conn, now)
+    return row[0] if row else None
+
+
+def claim_notice_obligation(obligation_id: str, now: Optional[float] = None) -> Optional[dict[str, Any]]:
+    """Claim a notice reply for one send, the way the sweeps claim theirs: 'attempting', owned by this
+    process, ``attempts`` bumped. Returns the claimed row; ``{"not_before": t}`` for a refused send whose
+    retry is not due yet; None when nothing is owed now (delivered, abandoned, a dead chat, the attempts
+    spent, or a send in flight in a live process). A first send carries no marker; a resend carries the
+    one that says why it may be a duplicate."""
+    now, (pid, started) = now if now is not None else time.time(), _owner_stamp()
+    with _DB_LOCK, _transaction() as conn:
+        row = conn.execute(
+            """SELECT state, attempts, created_at, updated_at, owner_pid, owner_started_at, last_error,
+                      platform, chat_id, thread_id, content, acp_update_id, acp_notice_event_id
+               FROM delivery_obligations WHERE obligation_id = ? AND acp_notice_event_id IS NOT NULL""",
+            (obligation_id,)).fetchone()
+        if row is None:
+            return None
+        (state, attempts, created_at, updated_at, owner_pid, owner_started_at, last_error,
+         platform, chat_id, thread_id, content, update_id, event_id) = row
+        if state not in ("pending", "attempting", "failed"):
+            return None
+        if state == "attempting" and _owner_alive(owner_pid, owner_started_at):
+            return None
+        flood = state == "failed" and is_flood_error(last_error)
+        dead = state == "failed" and not flood and classify_dead_error(str(last_error or "").lower())
+        if dead or attempts >= MAX_ATTEMPTS or (now - created_at) > STALE_AFTER_SECONDS:
+            conn.execute("UPDATE delivery_obligations SET state='abandoned', updated_at=? WHERE obligation_id=?",
+                         (now, obligation_id))
+            _log_abandoned(obligation_id, platform, chat_id, state, attempts, created_at, now)
+            return None
+        if state == "failed":
+            due = (flood_not_before(updated_at, last_error) if flood else
+                   _failed_stamp(updated_at) + _RETRY_BACKOFF_SECONDS[min(max(attempts - 1, 0),
+                                                                          len(_RETRY_BACKOFF_SECONDS) - 1)])
+            if now < due:
+                return {"not_before": due}
+        cursor = conn.execute(
+            """UPDATE delivery_obligations
+               SET state='attempting', attempts=attempts+1, updated_at=?, owner_pid=?, owner_started_at=?,
+                   last_error=NULL
+               WHERE obligation_id=? AND state=? AND attempts=?""",
+            (now, pid, started, obligation_id, state, attempts))
+        if not cursor.rowcount:
+            return None
+    first = state == "pending" and attempts == 0
+    marker = None if first else FLOOD_MARKER if flood else RECONNECTED_MARKER if state == "failed" else RECOVERED_MARKER
+    return {"obligation_id": obligation_id, "chat_id": chat_id, "thread_id": thread_id, "content": content,
+            "acp_update_id": update_id, "acp_notice_event_id": event_id, "attempts": attempts + 1,
+            "marker": marker}
+
+
+def notice_obligation_state(obligation_id: str) -> Optional[str]:
+    with _DB_LOCK, _transaction() as conn:
+        row = conn.execute("SELECT state FROM delivery_obligations WHERE obligation_id = ?",
+                           (obligation_id,)).fetchone()
+    return row[0] if row else None
 
 
 def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
