@@ -331,9 +331,9 @@ def record_notice_obligation(*, obligation_id: str, session_key: str, platform: 
 def claim_notice_obligation(obligation_id: str, now: Optional[float] = None) -> Optional[dict[str, Any]]:
     """Claim a notice reply for one send, the way the sweeps claim theirs: 'attempting', owned by this
     process, ``attempts`` bumped. Returns the claimed row; ``{"not_before": t}`` for a refused send whose
-    retry is not due yet; None when nothing is owed now (delivered, abandoned, a dead chat, the attempts
-    spent, or a send in flight in a live process). A first send carries no marker; a resend carries the
-    one that says why it may be a duplicate."""
+    retry is not due yet; None when nothing is owed now (delivered, blocked, abandoned, a dead chat, the
+    attempts spent, a live owner's last attempt, or a send in flight in a live process). A first send
+    carries no marker; a resend carries the one that says why it may be a duplicate."""
     now, (pid, started) = now if now is not None else time.time(), _owner_stamp()
     with _DB_LOCK, _transaction() as conn:
         row = conn.execute(
@@ -357,9 +357,12 @@ def claim_notice_obligation(obligation_id: str, now: Optional[float] = None) -> 
             _log_abandoned(obligation_id, platform, chat_id, state, attempts, created_at, now)
             return None
         if state == "failed":
-            due = (flood_not_before(updated_at, last_error) if flood else
-                   _failed_stamp(updated_at) + _RETRY_BACKOFF_SECONDS[min(max(attempts - 1, 0),
-                                                                          len(_RETRY_BACKOFF_SECONDS) - 1)])
+            # A live owner's row keeps the schedule ``pending_retries`` arms the runner's timer with (the
+            # last attempt is the boot's); a dead owner's row is a boot recovery, held only by a flood wait.
+            due = (retry_not_before(updated_at, last_error, attempts) if _owner_alive(owner_pid, owner_started_at)
+                   else flood_not_before(updated_at, last_error) if flood else now)
+            if due is None:
+                return None
             if now < due:
                 return {"not_before": due}
         cursor = conn.execute(
@@ -377,11 +380,29 @@ def claim_notice_obligation(obligation_id: str, now: Optional[float] = None) -> 
             "marker": marker}
 
 
-def notice_obligation_state(obligation_id: str) -> Optional[str]:
+def notice_obligation_state(obligation_id: str) -> tuple[Optional[str], Optional[str]]:
+    """A notice reply's state and the error it last settled with (a blocked row's reason)."""
     with _DB_LOCK, _transaction() as conn:
-        row = conn.execute("SELECT state FROM delivery_obligations WHERE obligation_id = ?",
+        row = conn.execute("SELECT state, last_error FROM delivery_obligations WHERE obligation_id = ?",
                            (obligation_id,)).fetchone()
-    return row[0] if row else None
+    return (row[0], row[1]) if row else (None, None)
+
+
+def owed_notice_obligations() -> list[str]:
+    """Every notice reply not settled yet (pending, attempting or failed), oldest first. Whether one is
+    due, and whether this process may take it, is ``claim_notice_obligation``'s to decide."""
+    with _DB_LOCK, _transaction() as conn:
+        rows = conn.execute(
+            """SELECT obligation_id FROM delivery_obligations
+               WHERE acp_notice_event_id IS NOT NULL AND state IN ('pending', 'attempting', 'failed')
+               ORDER BY created_at""").fetchall()
+    return [row[0] for row in rows]
+
+
+def mark_blocked(obligation_id: str, reason: str, *, attempt: Optional[int] = None) -> bool:
+    """Settle a notice reply that must never be sent (its anchor is gone, its conversation replaced):
+    terminal, never claimed or swept again, ``reason`` kept in ``last_error``."""
+    return _update_state(obligation_id, "blocked", reason, attempt=attempt)
 
 
 def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
@@ -641,7 +662,8 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
     """This process's failed rows that still await redelivery, one entry per adapter identity with the
     earliest deadline (``not_before``). The runner arms one redelivery timer per entry, so a row adopted
     at boot, skipped because its wait had not passed, or rejected again is never stranded. Rows past the
-    attempts cap or stale cutoff are left for the sweeps to abandon."""
+    attempts cap or stale cutoff are left for the sweeps to abandon. An ACP notice reply counts too: the
+    timer's sweep leaves it to ``acp_daemon_notice.recover_owed``, which sends it with its anchor."""
     now, (pid, started) = now if now is not None else time.time(), _owner_stamp()
     if started is None:
         return []
@@ -649,7 +671,8 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
         rows = conn.execute(
             """SELECT platform, adapter_profile, updated_at, last_error, attempts, created_at
                FROM delivery_obligations
-               WHERE state='failed' AND owner_pid IS ? AND owner_started_at IS ? AND acp_update_id IS NULL""",
+               WHERE state='failed' AND owner_pid IS ? AND owner_started_at IS ?
+                 AND (acp_update_id IS NULL OR acp_notice_event_id IS NOT NULL)""",
             (pid, started)).fetchall()
     earliest: dict[tuple, float] = {}
     for platform, adapter_profile, updated_at, last_error, attempts, created_at in rows:
@@ -673,7 +696,7 @@ def _prune_unlocked(conn, now: float) -> None:
     # declaring a death before answer), so it outlives the ordinary retention and the row cap.
     conn.execute(
         """DELETE FROM delivery_obligations
-           WHERE state IN ('delivered', 'abandoned') AND updated_at < ?
+           WHERE state IN ('delivered', 'abandoned', 'blocked') AND updated_at < ?
              AND (acp_update_id IS NULL OR updated_at < ?)""",
         (now - _RETENTION_SECONDS, now - _ACP_RETENTION_SECONDS))
     total = conn.execute("SELECT COUNT(*) FROM delivery_obligations WHERE acp_update_id IS NULL").fetchone()[0]

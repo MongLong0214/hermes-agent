@@ -3,8 +3,9 @@ original ``/acp`` message, or not at all.
 
 The runner, binding (``acp-canonical-ceo``), SessionDB and delivery ledger are real (the ``gw`` fixture
 of ``test_acp_managed_ingress``); the bound-turn runner and the cached actor are the coordinator test's
-stand-ins, and the Telegram adapter records its sends. A COMPLETED /acp receipt for update 901 (owner
-message 55, turn ``turn-1``) is the origin every notice here names unless a test says otherwise.
+stand-ins, and the Telegram adapter is the real one on a bot that records every Bot API send. A COMPLETED
+/acp receipt for update 901 (owner message 55, turn ``turn-1``) is the origin every notice here names
+unless a test says otherwise.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from gateway.canonical_surface import CanonicalTurnResult
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter, _api_request_profile
 from gateway.platforms.api_server_canonical import _process_started_at
-from gateway.platforms.base import SendResult
+from plugins.platforms.telegram.adapter import TelegramAdapter
 from tests.gateway.test_acp_managed_ingress import _TURN
 from tests.gateway.test_acp_managed_ingress import gw as gw_fixture
 from tests.gateway.test_canonical_receipt_coordinator import Actor
@@ -41,13 +42,37 @@ class Crash(BaseException):
     """The process dying at this point: nothing below it runs, no handler catches it."""
 
 
-class Telegram:
-    def __init__(self):
-        self.sends, self.results = [], []
+class Bot:
+    """Telegram's Bot API as the adapter's bot: records every ``send_message``, raises the next refusal."""
 
-    async def send(self, chat_id, content, reply_to=None, metadata=None):
-        self.sends.append({"chat_id": chat_id, "content": content, "reply_to": reply_to, "metadata": metadata})
-        return self.results.pop(0) if self.results else SendResult(success=True, message_id=str(900 + len(self.sends)))
+    def __init__(self):
+        self.calls, self.refusals = [], []
+
+    async def send_message(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.refusals:
+            raise self.refusals.pop(0)
+        return SimpleNamespace(message_id=900 + len(self.calls))
+
+
+class FloodWait(Exception):
+    """PTB's ``RetryAfter``: the platform's wait rides on ``retry_after``."""
+
+    def __init__(self, seconds):
+        super().__init__(f"Flood control exceeded. Retry in {seconds} seconds")
+        self.retry_after = seconds
+
+
+def telegram_adapter(reply_to_mode="first"):
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="1:u6-b1-test", reply_to_mode=reply_to_mode))
+    adapter._bot = Bot()
+    adapter.format_message = lambda content: content  # MarkdownV2 escaping is not what these tests judge
+    return adapter
+
+
+def replies(bot):
+    """(reply anchor, text) of every message the bot was asked to send."""
+    return [(call.get("reply_to_message_id"), call["text"]) for call in bot.calls]
 
 
 @pytest.fixture
@@ -73,7 +98,7 @@ def ceo(gw, monkeypatch):
 
     runner.run_bound_existing_turn = run_bound_existing_turn
     runner._dispatch_queued_turn_after_peer_turn = lambda _key: None
-    telegram = Telegram()
+    telegram = telegram_adapter()
     runner.adapters[Platform.TELEGRAM] = telegram
     monkeypatch.setattr(ingress, "read_secret", lambda: SECRET)
     monkeypatch.setattr(ingress, "_PROCESS_OWNER", None)
@@ -103,7 +128,8 @@ def ceo(gw, monkeypatch):
         response = asyncio.run(call())
         return response.status, json.loads(response.text)
 
-    yield SimpleNamespace(gw=gw, actor=actor, turns=turns, telegram=telegram, post=post, runner=runner, db=db)
+    yield SimpleNamespace(gw=gw, actor=actor, turns=turns, telegram=telegram, bot=telegram._bot, post=post,
+                          runner=runner, db=db)
     adapter._response_store.close()
 
 
@@ -154,6 +180,26 @@ def record(db, event_id):
     return json.loads(raw) if raw is not None else None
 
 
+def ledger_row(db, oid):
+    """(state, last_error) of one ledger row."""
+    [row] = db._read_all("SELECT state, last_error FROM delivery_obligations WHERE obligation_id = ?", (oid,))
+    return tuple(row)
+
+
+def age(db, oid, seconds=3600):
+    """Move the row's last settlement ``seconds`` into the past (its retry backoff has passed)."""
+    with db._lock:
+        db._conn.execute("UPDATE delivery_obligations SET updated_at = updated_at - ? WHERE obligation_id = ?",
+                         (seconds, oid))
+
+
+def recover(runner):
+    """The runner's own recovery points: an adapter reconnect (and the redelivery timer's sweep), then
+    the startup redelivery."""
+    asyncio.run(runner._redeliver_failed_obligations_for_platform(Platform.TELEGRAM, profile="default"))
+    asyncio.run(runner._redeliver_pending_obligations())
+
+
 # --- the shared contract ---------------------------------------------------------------------------
 
 # tests/fixtures/acp-daemon-notice-v1-vector.json in agent-control-plane, the vector both sides assert.
@@ -200,7 +246,7 @@ def test_a_resent_notice_runs_one_ceo_turn_and_sends_one_reply_to_the_original_m
         assert answer["receipt"]["lineage_root_digest"] == ceo.gw.lineage
         assert answer["delivery"] == {"state": "delivered"}
     assert len(ceo.turns) == 1
-    assert ceo.telegram.sends == [{"chat_id": CHAT, "content": "answer #1", "reply_to": "55", "metadata": None}]
+    assert replies(ceo.bot) == [(55, "answer #1")] and str(ceo.bot.calls[0]["chat_id"]) == CHAT
     [(oid, state, update_id, event_id, content)] = notice_rows(ceo.db)
     assert (state, update_id, event_id, content) == ("delivered", "901", body["event_id"], "answer #1")
     assert record(ceo.db, body["event_id"])["state"] == "answered"
@@ -215,8 +261,7 @@ def test_two_different_results_are_two_replies_to_the_same_message(ceo):
     assert ceo.post(one)[0] == 200 and ceo.post(two)[0] == 200
 
     assert len(ceo.turns) == 2
-    assert [s["reply_to"] for s in ceo.telegram.sends] == ["55", "55"]
-    assert [s["content"] for s in ceo.telegram.sends] == ["answer #1", "answer #2"]
+    assert replies(ceo.bot) == [(55, "answer #1"), (55, "answer #2")]
     assert [(r[1], r[3]) for r in notice_rows(ceo.db)] == [("delivered", one["event_id"]),
                                                            ("delivered", two["event_id"])]
 
@@ -229,7 +274,7 @@ def test_a_notice_for_a_previous_ceo_generation_is_refused_before_any_claim(ceo,
 
     assert ceo.post(body) == (409, {"error": "daemon_notice_destination_mismatch",
                                     "detail": "daemon_notice_destination_mismatch"})
-    assert ceo.turns == [] and ceo.telegram.sends == [] and notice_rows(ceo.db) == []
+    assert ceo.turns == [] and ceo.bot.calls == [] and notice_rows(ceo.db) == []
     assert record(ceo.db, body["event_id"]) is None
 
 
@@ -255,11 +300,11 @@ def test_an_origin_this_gateway_cannot_prove_sends_nothing_and_records_why(ceo, 
 
     assert status == 200 and answer["delivery"] == {"state": "undelivered", "reason": reason}
     assert len(ceo.turns) == 1
-    assert ceo.telegram.sends == [] and notice_rows(ceo.db) == []
+    assert ceo.bot.calls == [] and notice_rows(ceo.db) == []
     assert record(ceo.db, body["event_id"])["state"] == "undelivered"
     assert record(ceo.db, body["event_id"])["reason"] == reason
     assert ceo.post(body)[1]["delivery"] == {"state": "undelivered", "reason": reason}
-    assert len(ceo.turns) == 1 and ceo.telegram.sends == []
+    assert len(ceo.turns) == 1 and ceo.bot.calls == []
 
 
 def test_a_crash_after_the_ceo_answered_resumes_with_one_turn_and_one_reply(ceo, monkeypatch):
@@ -276,7 +321,7 @@ def test_a_crash_after_the_ceo_answered_resumes_with_one_turn_and_one_reply(ceo,
 
     assert status == 200 and answer["delivery"] == {"state": "delivered"}
     assert len(ceo.turns) == 1
-    assert [(s["reply_to"], s["content"]) for s in ceo.telegram.sends] == [("55", "answer #1")]
+    assert replies(ceo.bot) == [(55, "answer #1")]
     oid = record(ceo.db, body["event_id"])["obligation_id"]
     assert [r[0] for r in notice_rows(ceo.db)] == [oid]
 
@@ -293,29 +338,101 @@ def test_a_crash_mid_turn_is_never_run_again_and_its_claim_ends(ceo, monkeypatch
     assert record(ceo.db, body["event_id"])["state"] == "aborted"
     assert record(ceo.db, body["event_id"])["reason"] == "HERMES_PROCESS_DIED_BEFORE_ANSWER"
     assert ceo.post(body)[0] == 409
-    assert len(ceo.turns) == 1 and ceo.telegram.sends == [] and notice_rows(ceo.db) == []
+    assert len(ceo.turns) == 1 and ceo.bot.calls == [] and notice_rows(ceo.db) == []
 
 
-@pytest.mark.parametrize("error", ["Bad Request: message to be replied not found", "flood_control:5"])
-def test_a_refused_reply_is_retried_and_never_sent_without_its_anchor(ceo, error):
-    ceo.telegram.results.append(SendResult(success=False, error=error))
+@pytest.mark.parametrize("reply_to_mode", ["off", "first"])
+def test_every_part_of_the_reply_answers_the_anchor_whatever_the_reply_to_mode(ceo, reply_to_mode):
+    ceo.runner.adapters[Platform.TELEGRAM] = telegram = telegram_adapter(reply_to_mode)
+    ceo.actor.run = lambda _text: "CEO answer. " * 900  # three Telegram messages
+
+    status, answer = ceo.post(signed(ceo.gw))
+
+    assert status == 200 and answer["delivery"] == {"state": "delivered"}
+    assert len(telegram._bot.calls) == 3
+    assert [(c["reply_to_message_id"], c.get("allow_sending_without_reply")) for c in telegram._bot.calls] == \
+        [(55, False)] * 3
+
+
+def test_a_deleted_anchor_blocks_the_reply_and_nothing_goes_out_without_it(ceo, monkeypatch):
+    monkeypatch.setattr(ceo.runner, "_running", True)
+    ceo.bot.refusals.append(Exception("Bad Request: message to be replied not found"))
     body = signed(ceo.gw)
 
     status, answer = ceo.post(body)
 
-    assert status == 200 and answer["delivery"] == {"state": "owed"}
+    blocked = {"state": "blocked", "reason": "REPLY_ANCHOR_GONE"}
+    assert status == 200 and answer["delivery"] == blocked
+    [(oid, *_)] = notice_rows(ceo.db)
+    assert ledger_row(ceo.db, oid) == ("blocked", "REPLY_ANCHOR_GONE")
+    age(ceo.db, oid)
+    recover(ceo.runner)
+    assert ceo.post(body)[1]["delivery"] == blocked
+    assert replies(ceo.bot) == [(55, "answer #1")] and len(ceo.turns) == 1
+
+
+def test_an_answer_owed_to_a_replaced_conversation_is_never_sent(ceo, monkeypatch):
+    ceo.bot.refusals.append(Exception("Internal Server Error"))
+    body = signed(ceo.gw)
+    assert ceo.post(body)[1]["delivery"] == {"state": "owed"}
+    [(oid, *_)] = notice_rows(ceo.db)
+    age(ceo.db, oid)
+    assert ceo.runner.session_store.reset_session(ceo.gw.entry.session_key).session_id != ceo.gw.entry.session_id
+    monkeypatch.setattr(ceo.runner, "_running", True)
+
+    status, answer = ceo.post(body)
+
+    assert status == 200 and answer["delivery"] == {"state": "undelivered", "reason": "STALE_GENERATION"}
+    assert ledger_row(ceo.db, oid) == ("blocked", "STALE_GENERATION")
+    recover(ceo.runner)
+    assert replies(ceo.bot) == [(55, "answer #1")]  # the refused first send, nothing after it
+    assert len(ceo.turns) == 1
+
+
+@pytest.mark.parametrize("cause", ["adapter_missing", "flood"])
+def test_an_owed_reply_is_sent_by_the_runners_own_recovery_in_a_live_process(ceo, monkeypatch, cause):
+    if cause == "adapter_missing":
+        del ceo.runner.adapters[Platform.TELEGRAM]
+    else:
+        ceo.bot.refusals.append(FloodWait(30))
+
+    assert ceo.post(signed(ceo.gw))[1]["delivery"] == {"state": "owed"}
+
     [(oid, state, *_)] = notice_rows(ceo.db)
     assert state == "failed"
-    # The anchorless sweeps never take it.
+    # The anchorless sweeps never take it; the runner's redelivery timer is armed for a refused one.
     assert delivery_ledger.sweep_recoverable() == [] and delivery_ledger.sweep_failed_for_runtime("telegram") == []
-    with ceo.db._lock:
-        ceo.db._conn.execute("UPDATE delivery_obligations SET updated_at = updated_at - 3600 "
+    assert [(r["platform"], r["profile"]) for r in delivery_ledger.pending_retries()] == \
+        ([] if cause == "adapter_missing" else [("telegram", "default")])
+    ceo.runner.adapters[Platform.TELEGRAM] = ceo.telegram
+    age(ceo.db, oid)
+    monkeypatch.setattr(ceo.runner, "_running", True)
+    asyncio.run(ceo.runner._redeliver_failed_obligations_for_platform(Platform.TELEGRAM, profile="default"))
+
+    assert ledger_row(ceo.db, oid)[0] == "delivered"
+    sent = replies(ceo.bot)[-1]
+    assert sent[0] == 55 and sent[1].endswith("answer #1")
+    assert len(ceo.bot.calls) == (1 if cause == "adapter_missing" else 2) and len(ceo.turns) == 1
+
+
+def test_a_reply_owed_when_the_process_died_is_sent_by_startup_recovery(ceo, monkeypatch):
+    ceo.bot.refusals.append(Exception("Internal Server Error"))
+    body = signed(ceo.gw)
+    assert ceo.post(body)[1]["delivery"] == {"state": "owed"}
+    [(oid, *_)] = notice_rows(ceo.db)
+    with ceo.db._lock:  # the process that owned the row is gone
+        ceo.db._conn.execute("UPDATE delivery_obligations SET owner_pid = NULL, owner_started_at = NULL "
                              "WHERE obligation_id = ?", (oid,))
-    assert asyncio.run(notices.deliver_owed(ceo.runner, oid)) == "delivered"
-    assert len(ceo.turns) == 1
-    assert [s["reply_to"] for s in ceo.telegram.sends] == ["55", "55"]
-    assert ceo.telegram.sends[1]["content"].endswith("answer #1") and ceo.telegram.sends[1]["content"] != "answer #1"
-    assert asyncio.run(notices.deliver_owed(ceo.runner, oid)) == "delivered" and len(ceo.telegram.sends) == 2
+    monkeypatch.setattr(ingress, "_PROCESS_OWNER", None)
+    monkeypatch.setattr(ceo.runner, "_running", True)
+
+    asyncio.run(ceo.runner._redeliver_pending_obligations())
+    asyncio.run(ceo.runner._redeliver_pending_obligations())
+
+    assert ledger_row(ceo.db, oid)[0] == "delivered"
+    assert [anchor for anchor, _ in replies(ceo.bot)] == [55, 55]
+    assert replies(ceo.bot)[1][1].endswith("answer #1") and replies(ceo.bot)[1][1] != "answer #1"
+    assert ceo.post(body)[1]["delivery"] == {"state": "delivered"} and len(ceo.bot.calls) == 2
 
 
 # --- what a notice is not ---------------------------------------------------------------------------
@@ -331,7 +448,7 @@ def test_notice_text_is_quoted_daemon_data_never_owner_speech(ceo):
     assert (turn.event.author_id, turn.event.channel_id) == ("acp-daemon", "acp-daemon-notice")
     assert turn.peer["author_id"] == "acp-daemon" and turn.peer["principal"] != "owner"
     assert turn.event.text == notices.LABEL + text
-    assert [(s["chat_id"], s["reply_to"]) for s in ceo.telegram.sends] == [(CHAT, "55")]
+    assert [(str(c["chat_id"]), c["reply_to_message_id"]) for c in ceo.bot.calls] == [(CHAT, 55)]
 
 
 @pytest.mark.parametrize("change,status,code", [
@@ -350,7 +467,7 @@ def test_a_forged_or_malformed_notice_is_refused_before_any_claim(ceo, change, s
         del body[drop]
 
     assert ceo.post(body) == (status, {"error": code, "detail": code})
-    assert ceo.turns == [] and ceo.telegram.sends == []
+    assert ceo.turns == [] and ceo.bot.calls == []
     assert record(ceo.db, body["event_id"]) is None
 
 

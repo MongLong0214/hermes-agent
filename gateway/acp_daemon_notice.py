@@ -20,6 +20,14 @@ The notice's record, one ``state_meta`` row per ``event_id`` on the binding's st
 
 A ``claimed`` record not in flight in this process is resumed by a resend of the same notice: the
 coordinator answers from its receipt and never runs the turn again.
+
+The reply itself is a delivery-ledger row (``record_notice_obligation``). Every send of it, the first,
+a retry or a resend of the notice, first checks that the binding still resolves to the conversation
+the notice was claimed in (session id and lineage root); a replaced one blocks the row
+(``STALE_GENERATION``), never readdressing the answer. Each part is a reply to the anchor or nothing:
+a deleted anchor blocks the row (``REPLY_ANCHOR_GONE``). A row still owed is sent again from the
+runner's own recovery points (``recover_owed``): startup redelivery, an adapter reconnect, and the
+redelivery timer that ``pending_retries`` arms.
 """
 
 from __future__ import annotations
@@ -33,8 +41,8 @@ import logging
 import os
 import re
 import sqlite3
-import time
 from contextlib import closing
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from gateway import acp_managed_ingress
@@ -69,9 +77,14 @@ _PRE_CLAIM = frozenset({"canonical_binding_stale", "canonical_agent_replaced", "
                         "canonical_runtime_refused", "canonical_envelope_escape",
                         "canonical_history_unanswered", "canonical_roster_unavailable"})
 _DIED = "HERMES_PROCESS_DIED_BEFORE_ANSWER"
+STALE_GENERATION = "STALE_GENERATION"
+REPLY_ANCHOR_GONE = "REPLY_ANCHOR_GONE"
+# Telegram's refusal of a reply whose anchor was deleted (the adapter's own markers).
+_ANCHOR_GONE = ("message to be replied not found", "reply message not found")
+_PART_UNITS = 4096  # Telegram's text limit, in UTF-16 code units
+_PRINCIPAL = SimpleNamespace(author_id=AUTHOR, channel_id=CHANNEL)
 
 _IN_FLIGHT: set[str] = set()
-_RETRIES: dict[str, asyncio.Task] = {}
 
 
 def canonical_json(value: Any) -> str:
@@ -185,24 +198,35 @@ class _NoticeBinding(CanonicalSurfaceBinding):
         return (author_id, channel_id) == (AUTHOR, CHANNEL)
 
 
-def _current_identity(runner: Any, binding: Any, event: Any) -> Optional[dict]:
-    """This gateway's CEO identity now, as ``GET /v1/canonical-surface/identity`` states it."""
-    from gateway.platforms.api_server_canonical import _process_started_at
+def _notice_binding(binding: Any) -> _NoticeBinding:
+    return _NoticeBinding(**{f.name: getattr(binding, f.name) for f in dataclasses.fields(binding)})
+
+
+def _conversation(runner: Any, binding: Any) -> Optional[dict]:
+    """The CEO conversation the binding resolves to now, the durable half of its identity (session id
+    and lineage root digest); None when the resolver proves none."""
     from hermes_state_target_bind import _lineage_root_digest, _resolve_lineage_root
 
     try:
-        _entry, proof = ExistingCanonicalBindingResolver(runner.session_store).resolve_with_proof(binding, event)
+        _entry, proof = ExistingCanonicalBindingResolver(runner.session_store).resolve_with_proof(
+            _notice_binding(binding), _PRINCIPAL)
         with closing(sqlite3.connect(proof.db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             root = _resolve_lineage_root(conn, proof.session_id)
-    except Exception:
+    except (ValueError, RuntimeError, OSError, sqlite3.Error):  # stale binding, unreadable lineage or file
         return None
-    pid = os.getpid()
+    return {"session_id": proof.session_id, "lineage_root_digest": _lineage_root_digest(root)}
+
+
+def _current_identity(runner: Any, binding: Any) -> Optional[dict]:
+    """This gateway's CEO identity now, as ``GET /v1/canonical-surface/identity`` states it."""
+    from gateway.platforms.api_server_canonical import _process_started_at
+
+    conversation, pid = _conversation(runner, binding), os.getpid()
     started = _process_started_at(pid)
-    if started is None:
+    if conversation is None or started is None:
         return None
-    return {"session_id": proof.session_id, "lineage_root_digest": _lineage_root_digest(root),
-            "process_pid": pid, "process_started_at": started}
+    return {**conversation, "process_pid": pid, "process_started_at": started}
 
 
 def _record_key(event_id: str) -> str:
@@ -259,7 +283,7 @@ async def receive(runner: Any, raw: bytes) -> tuple[int, dict]:
 
 async def _serve(runner: Any, db: Any, binding: Any, notice: DaemonNotice) -> tuple[int, dict]:
     proof = {"proven_db_path": db.db_path, "proven_db_identity": db._db_file_identity}
-    notice_binding = _NoticeBinding(**{f.name: getattr(binding, f.name) for f in dataclasses.fields(binding)})
+    notice_binding = _notice_binding(binding)
     event = CanonicalIngressEvent(binding=binding.name, event_id=notice.event_id, author_id=AUTHOR,
                                   channel_id=CHANNEL, text=LABEL + notice.text,
                                   expected_identity=dict(notice.destination))
@@ -269,17 +293,18 @@ async def _serve(runner: Any, db: Any, binding: Any, notice: DaemonNotice) -> tu
         return _refusal(409, "daemon_notice_payload_mismatch")
     fresh = record is None or record.get("state") == "refused"
     if fresh:
-        # Only a new claim needs the destination to be this process: a recorded notice is answered from
-        # its records, which never runs the turn again.
-        current = _current_identity(runner, notice_binding, event)
+        # A new claim needs the destination to be this process. A recorded notice is answered from its
+        # records, which never runs the turn again; its reply re-checks the conversation on every send.
+        current = _current_identity(runner, binding)
         if current is None:
             return _refusal(409, "canonical_binding_stale")
         if current != notice.destination:
             return _refusal(409, "daemon_notice_destination_mismatch")
         origin, why = notice_origin(notice.text)
+        generation = {k: notice.destination[k] for k in ("session_id", "lineage_root_digest")}
         claimed = json.dumps({"v": 1, "state": "claimed", "owner": acp_managed_ingress.process_owner(),
-                              "payload_digest": notice.payload_digest, "origin": origin, "origin_reason": why},
-                             sort_keys=True)
+                              "payload_digest": notice.payload_digest, "origin": origin, "origin_reason": why,
+                              "generation": generation}, sort_keys=True)
         won = (db.claim_meta_once(key, claimed, **proof) if raw is None
                else db.compare_and_set_meta(key, raw, claimed, **proof))
         if not won:
@@ -287,7 +312,7 @@ async def _serve(runner: Any, db: Any, binding: Any, notice: DaemonNotice) -> tu
         raw, record = claimed, json.loads(claimed)
     state = record.get("state")
     if state == "answered":
-        return _accepted(notice, {"state": await deliver_owed(runner, record["obligation_id"])})
+        return _accepted(notice, await deliver_owed(runner, record["obligation_id"]))
     if state == "undelivered":
         return _accepted(notice, {"state": "undelivered", "reason": record.get("reason")})
     if state != "claimed":
@@ -340,51 +365,134 @@ async def _answered(runner: Any, db: Any, binding: Any, notice: DaemonNotice, re
     if obligation_id is None:
         raise ValueError("daemon_notice_obligation_unrecorded")
     advance(state="answered", obligation_id=obligation_id)
-    return _accepted(notice, {"state": await deliver_owed(runner, obligation_id)})
+    return _accepted(notice, await deliver_owed(runner, obligation_id))
 
 
-async def deliver_owed(runner: Any, obligation_id: str) -> str:
-    """Send a notice's owed reply once if it is due, as a reply to the receipt's message, and answer the
-    row's delivery state. Never sends without that anchor; a refused send is retried on its backoff."""
+async def deliver_owed(runner: Any, obligation_id: str) -> dict:
+    """Send a notice's owed reply once if it is due and answer the row's delivery state. A send not due
+    yet, or refused for a while, wakes the runner's redelivery timer, whose sweep comes back here."""
     row = await asyncio.to_thread(ledger.claim_notice_obligation, obligation_id)
-    if row is None or "not_before" in row:
-        if row is not None:
-            _schedule(runner, obligation_id, row["not_before"])
-        return "delivered" if await asyncio.to_thread(ledger.notice_obligation_state, obligation_id) == "delivered" \
-            else "owed"
-    db = acp_managed_ingress.launch_home_store(runner)
-    _raw, record = _read(db, _record_key(row["acp_notice_event_id"])) if db is not None else (None, None)
-    origin = (record or {}).get("origin") or {}
-    anchor = None
-    if origin.get("update_id") == row["acp_update_id"]:
-        anchor, _why = receipts.notice_reply_anchor(db, row["acp_update_id"], origin.get("turn_request_id"),
-                                                    row["chat_id"])
-    adapter = _delivery_adapter(runner)
-    if anchor is None or adapter is None:
-        await asyncio.to_thread(ledger.release_runtime_claim, obligation_id,
-                                "send_path_degraded" if anchor is not None else "notice_anchor_unavailable",
-                                attempt=row["attempts"])
-        return "owed"
-    content, error = (row["marker"] or "") + row["content"], "send failed"
-    try:
-        result = await adapter.send(chat_id=row["chat_id"], content=content, reply_to=anchor,
-                                    metadata={"thread_id": row["thread_id"]} if row["thread_id"] else None)
-    except Exception as exc:
-        result = None
-        error = f"send raised {type(exc).__name__}"
-    if result is not None and getattr(result, "success", False):
-        from gateway.platforms.base import sent_message_ids
+    if row is not None and "not_before" not in row:
+        await _send_claimed(runner, row)
+    elif row is not None:
+        _arm_retry(runner)
+    return _delivery(*await asyncio.to_thread(ledger.notice_obligation_state, obligation_id))
 
-        await asyncio.to_thread(ledger.mark_delivered, obligation_id, attempt=row["attempts"],
-                                message_ids=sent_message_ids(result))
-        return "delivered"
-    if result is not None:
-        error = str(getattr(result, "error", "") or "send failed")
-    await asyncio.to_thread(ledger.mark_failed, obligation_id, error, attempt=row["attempts"])
-    retry = await asyncio.to_thread(ledger.claim_notice_obligation, obligation_id)
-    if retry is not None and "not_before" in retry:
-        _schedule(runner, obligation_id, retry["not_before"])
-    return "owed"
+
+async def recover_owed(runner: Any) -> int:
+    """Send every owed notice reply that is due. Called where the runner recovers its own replies
+    (startup redelivery, an adapter reconnect, the redelivery timer's sweep), whose anchorless sends
+    never take these rows. Never raises; answers how many were delivered."""
+    if not getattr(runner, "_running", True):
+        return 0
+    try:
+        owed = await asyncio.to_thread(ledger.owed_notice_obligations) \
+            if await asyncio.to_thread(ledger.ledger_enabled) else []
+    except Exception:
+        logger.debug("owed ACP notice replies could not be listed", exc_info=True)
+        return 0
+    delivered = 0
+    for obligation_id in owed:
+        try:
+            delivered += (await deliver_owed(runner, obligation_id))["state"] == "delivered"
+        except Exception:
+            logger.warning("owed ACP notice reply %s was not recovered", obligation_id, exc_info=True)
+    return delivered
+
+
+def _delivery(state: Optional[str], reason: Optional[str]) -> dict:
+    """The ``delivery`` answer for a row in ``state``."""
+    if state == "delivered":
+        return {"state": "delivered"}
+    if state == "blocked":
+        return {"state": "undelivered" if reason == STALE_GENERATION else "blocked", "reason": reason}
+    if state == "abandoned":
+        return {"state": "blocked", "reason": "DELIVERY_ABANDONED"}
+    return {"state": "owed"}
+
+
+async def _send_claimed(runner: Any, row: dict) -> None:
+    """Send one claimed row, or settle why not, under that claim (``attempt`` fences the outcome)."""
+    oid, attempt = row["obligation_id"], row["attempts"]
+    try:
+        outcome, detail = _sendable(runner, row)
+        if outcome == "send":
+            outcome, detail = await _send_anchored(_delivery_adapter(runner), row, detail)
+    except Exception as exc:  # settle the claim: one left 'attempting' in a live process waits for a restart
+        logger.warning("ACP notice reply %s was not sent", oid, exc_info=True)
+        outcome, detail = "failed", f"send raised {type(exc).__name__}"
+    if outcome == "delivered":
+        await asyncio.to_thread(ledger.mark_delivered, oid, attempt=attempt, message_ids=detail)
+    elif outcome == "blocked":
+        logger.warning("ACP notice reply %s blocked, nothing sent: %s", oid, detail)
+        await asyncio.to_thread(ledger.mark_blocked, oid, detail, attempt=attempt)
+    elif outcome == "unavailable":
+        # Unsent, no attempt spent; reconnect-only, so the adapter's reconnect sweep resends it.
+        await asyncio.to_thread(ledger.release_runtime_claim, oid, "send_path_degraded", attempt=attempt)
+    else:
+        await asyncio.to_thread(ledger.mark_failed, oid, detail, attempt=attempt)
+        _arm_retry(runner)
+
+
+def _sendable(runner: Any, row: dict) -> tuple[str, Any]:
+    """``("send", anchor)`` when the row may go out now: the binding still resolves to the conversation
+    the notice was claimed in, and the receipt still proves the anchor. Else why not."""
+    db = acp_managed_ingress.launch_home_store(runner)
+    if db is None:
+        return "unavailable", None
+    _raw, record = _read(db, _record_key(row["acp_notice_event_id"]))
+    binding = (getattr(runner.config, "canonical_surface_bindings", None) or {}).get(BINDING)
+    current = _conversation(runner, binding) if binding is not None else None
+    if current is None:
+        return "failed", "canonical_binding_unproven"
+    if (record or {}).get("generation") != current:
+        return "blocked", STALE_GENERATION
+    origin = record.get("origin") or {}
+    if origin.get("update_id") != row["acp_update_id"]:
+        return "blocked", "origin_mismatch"
+    anchor, why = receipts.notice_reply_anchor(db, row["acp_update_id"], origin.get("turn_request_id"),
+                                               row["chat_id"])
+    return ("send", anchor) if anchor is not None else ("blocked", why)
+
+
+async def _send_anchored(adapter: Any, row: dict, anchor: str) -> tuple[str, Any]:
+    """Send the row as replies to message ``anchor`` and nothing else, on the adapter's bot: the
+    adapter's ``send`` honours ``reply_to_mode`` and resends without a deleted anchor, so it is not
+    used. Every part carries the anchor, Telegram is told never to drop it, and no part is resent
+    without it. ``("delivered", message ids)``, or the outcome and the error to settle with."""
+    bot = getattr(adapter, "_bot", None)
+    if bot is None or getattr(adapter, "_send_path_degraded", False):
+        return "unavailable", None
+    from gateway.platforms.base import BasePlatformAdapter, utf16_len
+
+    chat = int(row["chat_id"]) if str(row["chat_id"]).lstrip("-").isdigit() else row["chat_id"]
+    thread = {"message_thread_id": int(row["thread_id"])} if row["thread_id"] else {}
+    sent = []
+    for part in BasePlatformAdapter.truncate_message((row["marker"] or "") + row["content"], _PART_UNITS,
+                                                     len_fn=utf16_len):
+        try:
+            message = await bot.send_message(chat_id=chat, text=part, reply_to_message_id=int(anchor),
+                                             allow_sending_without_reply=False, **thread)
+        except Exception as exc:  # any Bot API refusal settles the row; _refused classifies it
+            logger.warning("ACP notice reply %s: Telegram refused a part", row["obligation_id"], exc_info=True)
+            return _refused(exc)
+        sent.append(str(message.message_id))
+    return "delivered", sent
+
+
+def _refused(exc: Exception) -> tuple[str, str]:
+    """A refused part: a deleted anchor blocks the row; a flood keeps the platform's wait
+    (``flood_control:<seconds>``, the ledger's own backoff); anything else is a failed send."""
+    from agent.redact import redact_sensitive_text
+
+    text = str(exc)
+    if any(marker in text.lower() for marker in _ANCHOR_GONE):
+        return "blocked", REPLY_ANCHOR_GONE
+    wait = getattr(exc, "retry_after", None)
+    if wait is not None:
+        seconds = wait.total_seconds() if hasattr(wait, "total_seconds") else float(wait)
+        return "failed", f"{ledger.FLOOD_ERROR_PREFIX}{seconds:g}"
+    return "failed", redact_sensitive_text(f"{type(exc).__name__}: {text}", force=True)[:500]
 
 
 def _delivery_adapter(runner: Any) -> Any:
@@ -394,14 +502,11 @@ def _delivery_adapter(runner: Any) -> Any:
     return runner._delivery_adapter_for(runner._restored_source(entry)) if entry is not None else None
 
 
-def _schedule(runner: Any, obligation_id: str, not_before: float) -> None:
-    """One in-process retry per row; a restart drops it (a resend of the notice resumes it)."""
-    if obligation_id in _RETRIES and not _RETRIES[obligation_id].done():
-        return
+def _arm_retry(runner: Any) -> None:
+    """Wake the runner's redelivery timer for the Telegram bot: it reads this row's deadline from
+    ``pending_retries`` and its sweep reaches ``recover_owed``."""
+    schedule = getattr(runner, "_schedule_flood_redelivery", None)
+    if callable(schedule):
+        from gateway.config import Platform
 
-    async def later() -> None:
-        await asyncio.sleep(ledger.flood_retry_delay(not_before - time.time()))
-        _RETRIES.pop(obligation_id, None)
-        await deliver_owed(runner, obligation_id)
-
-    _RETRIES[obligation_id] = asyncio.get_running_loop().create_task(later())
+        schedule(Platform.TELEGRAM)

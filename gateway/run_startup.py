@@ -508,6 +508,8 @@ class GatewayStartupMixin:
                 # 'attempting', and a boot claim cut mid-send waits for the next boot as possibly sent.
                 await self._release_unsent_claims(rows[index + 1:], shutting_down=not getattr(self, "_running", True))
                 raise
+        from gateway.acp_daemon_notice import recover_owed  # never in ``claimed``: a notice reply needs its anchor
+        await recover_owed(self)
         # Whatever is still waiting on a flood penalty or a retry backoff (adopted at boot, skipped as not
         # yet due, refused again just now) gets a timer, so no rejected reply waits for the next restart.
         with _log_suppressed(logging.DEBUG, "arming flood redelivery timers failed", exc_info=True):
@@ -626,8 +628,6 @@ class GatewayStartupMixin:
                 claimed = await asyncio.shield(claim)
             except Exception:
                 logger.debug("runtime delivery ledger sweep failed after %s reconnect", platform.value, exc_info=True)
-                return 0
-            if not claimed:
                 return 0
             # Clear before any send so the reconnect path cannot both redeliver AND resume the same turn.
             sendable = await self._clear_resume_pending_for_claimed_obligations(claimed, require_success=True)
