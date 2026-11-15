@@ -821,6 +821,11 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     try:
         _start_gateway_configure_logging(verbosity)
 
+        # Launched by `agentctl bootstrap hermes`: this process proves ACP's token before it serves.
+        from gateway.acp_bootstrap import bootstrap_for_config
+        if not await asyncio.to_thread(bootstrap_for_config, resolved_config):
+            return False
+
         from gateway.run_startup import recover_left_core_at_gateway_start
         if await asyncio.to_thread(recover_left_core_at_gateway_start) and config is None:
             resolved_config = _reload_config_keeping_multiplex_verdict(resolved_config)
