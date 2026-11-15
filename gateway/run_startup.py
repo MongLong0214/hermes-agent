@@ -826,7 +826,9 @@ class GatewayStartupMixin:
         live = self._inbound_live_ids()
         for index, (record, event, adapter) in enumerate(targets):
             recovery_id = record["recovery_id"]
-            state = await self._settle_stored_inbound(record, adapter)
+            handed = await self._release_if_handed_to_authority(record)
+            state = ("settled" if handed else "unknown") if handed is not False else (
+                await self._settle_stored_inbound(record, adapter))
             if state in ("settled", "owed"):
                 continue
             if state == "unanswered":
@@ -953,6 +955,64 @@ class GatewayStartupMixin:
                 source, obligation_id, claimed, session_key=obligation.session_key,
                 metadata={"thread_id": source.thread_id} if getattr(source, "thread_id", None) else None)
 
+    async def _release_if_handed_to_authority(self, record: dict) -> Optional[bool]:
+        """True, once its record is released, when a session authority's FIFO already holds the stored
+        message (``_inbound_handed_to_authority``): its row answers it, so the record owes nothing and
+        is never run. False when no FIFO holds it. None when that could not be read, or the release
+        failed: the record stays and nothing runs from it."""
+        from gateway.run_inbound import INBOUND_DROPPED
+        recovery_id = record["recovery_id"]
+        try:
+            handed = await asyncio.to_thread(self._inbound_handed_to_authority, record)
+        except Exception:
+            logger.warning("Whether a session authority holds stored owner message %s could not be read; it is "
+                           "kept and not run", recovery_id, exc_info=True)
+            return None
+        if not handed:
+            return False
+        logger.info("Stored owner message %s is already in a session authority's queue; its record is released "
+                    "and the queue answers it", recovery_id)
+        return True if self._settle_inbound_records([recovery_id], INBOUND_DROPPED) else None
+
+    def _inbound_handed_to_authority(self, record: dict) -> bool:
+        """Whether a session authority's FIFO holds the message *record* stores, queued, running or done.
+        The adapter releases a message's arrival record once that FIFO commits it (gateway/run_inbound.py,
+        _hand_inbound_records_to_authority), so a kill between the commit and the release leaves both. The
+        FIFO row is found on the record's session under its own identity (gateway/session_authority.py,
+        _admit_native): the platform message id as its request id, an edit's with its revision; a message
+        without one by the route, arrival time and text its envelope stores. Raises when a store cannot
+        answer."""
+        import json
+
+        from gateway.session_authorities import admission_owner, all_authorities
+        data = record["event"]
+        entry = self.session_store.lookup_by_session_key_existing(record["session_key"])
+        if entry is None or not entry.session_id:
+            return False  # no session: nothing could have admitted it
+        message_id = data.get("message_id")
+        request_id = None
+        if message_id:
+            revision = data.get("edit_revision")
+            request_id = str(message_id) + (f":edit:{revision}" if revision else "")
+        for authority in all_authorities(self):
+            targets = tuple(dict.fromkeys(sid for sid in (entry.session_id, admission_owner(authority, entry.session_id))
+                                          if sid))
+            marks = ",".join("?" * len(targets))
+            if request_id is not None:
+                if authority.db._read_one(f"SELECT 1 FROM session_admissions WHERE target_session_id IN ({marks}) "
+                                          "AND request_id = ? LIMIT 1", (*targets, request_id)):
+                    return True
+                continue
+            for row in authority.db._read_all(f"SELECT payload_json FROM session_admissions WHERE target_session_id "
+                                              f"IN ({marks}) ORDER BY seq DESC", targets):
+                payload = json.loads(row["payload_json"])
+                envelope = payload.get("native_text_v1") if isinstance(payload, dict) else None
+                if (isinstance(envelope, dict) and not (envelope.get("event") or {}).get("message_id")
+                        and envelope.get("route") == record["session_key"]
+                        and envelope.get("timestamp") == data.get("timestamp") and payload.get("text") == data.get("text")):
+                    return True
+        return False
+
     async def _ledger_answered_inbound_records(self) -> int:
         """Boot pass, before the marker recovery and the delivery sweep: every stored message of an
         earlier process whose reply is owed (``_owe_stored_answer``: an incomplete obligation in the
@@ -965,6 +1025,8 @@ class GatewayStartupMixin:
         owed = 0
         for record in shutdown_flush.load_inbound_records():
             if record["recovery_id"] not in live:
+                if await self._release_if_handed_to_authority(record) is not False:
+                    continue  # handed off (released), or not known to be: nothing is owed or run from it
                 try:
                     owed += (await self._owe_stored_answer(record))[0] == "owed"
                 except Exception:

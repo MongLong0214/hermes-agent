@@ -215,6 +215,8 @@ _INBOUND_EVENT_FIELDS = (
     "media_types", "media_text_inlined", "reply_to_message_id", "reply_to_text", "reply_to_author_id",
     "reply_to_author_name", "reply_to_is_own_message", "prompt_response", "auto_skill", "channel_prompt",
     "channel_context", "internal", "metadata", "allow_gateway_control", "user_id", "user_name",
+    # An edit is its own input (its FIFO row's request id carries the revision: session_authority._admit_native).
+    "edit_revision",
 )
 # Trust signals SessionSource.to_dict() leaves off the wire on purpose; a local record keeps them.
 _INBOUND_SOURCE_FLAGS = ("is_bot", "role_authorized", "delivered_via_upstream_relay")
