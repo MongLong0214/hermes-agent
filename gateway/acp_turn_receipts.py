@@ -289,6 +289,23 @@ def lookup(db: Any, update_id: Any) -> TelegramTurnReceipt:
         content=terminal["content"], delivery=terminal["delivery"])
 
 
+def notice_reply_anchor(db: Any, update_id: Any, turn_request_id: Any, chat_id: Any) -> tuple[Optional[str], str]:
+    """The message a reply to update ``update_id`` anchors on, from this gateway's own receipt: its
+    ``message_id`` when the receipt is COMPLETED, names ``turn_request_id``, and its answer was delivered
+    to ``chat_id``; otherwise None and why. Read-only, like ``lookup``."""
+    receipt = lookup(db, update_id)
+    if receipt.status != "COMPLETED":
+        return None, "receipt_not_completed"
+    if receipt.turn_request_id is None or receipt.turn_request_id != turn_request_id:
+        return None, "turn_mismatch"
+    delivered_to = _int_or_none((receipt.delivery or {}).get("chat_id"))
+    if delivered_to is None or delivered_to != _int_or_none(chat_id):
+        return None, "chat_mismatch"
+    if type(_wire_id(receipt.message_id)) is not int:
+        return None, "message_id_invalid"
+    return str(receipt.message_id), "ok"
+
+
 class ReceiptContractError(Exception):
     """A receipt this store holds that cannot be stated in ACP's receipt contract without inventing a
     value. The GET answers an explicit error for it, so ACP keeps the turn in doubt."""

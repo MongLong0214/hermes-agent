@@ -218,6 +218,13 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         # the same UPDATE that marks the row delivered: an /acp receipt's delivery evidence.
         add_column_if_missing(conn, "delivery_obligations", "delivered_message_ids",
                               "delivered_message_ids TEXT")
+    if "acp_notice_event_id" not in columns:
+        # U6 B1: the ACP daemon notice whose CEO answer this row replies with (gateway.acp_daemon_notice).
+        # Unique, so one notice can never own two replies; such a row also carries ``acp_update_id``,
+        # which keeps it out of the anchorless sweeps below.
+        add_column_if_missing(conn, "delivery_obligations", "acp_notice_event_id", "acp_notice_event_id TEXT")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS delivery_obligations_acp_notice_event "
+                 "ON delivery_obligations(acp_notice_event_id) WHERE acp_notice_event_id IS NOT NULL")
 
 
 def _transaction():
@@ -297,6 +304,120 @@ def record_obligation(*, obligation_id: str, session_key: str, platform: str, ch
         # Same transaction, same connection: the cron ledgers prune this way too
         # (cron/delivery_queue._prune_terminal_unlocked, cron/executions._prune_unlocked).
         _prune_unlocked(conn, now)
+
+
+def record_notice_obligation(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
+                             thread_id: Optional[str], content: str, acp_update_id: str,
+                             acp_notice_event_id: str) -> Optional[str]:
+    """Record the reply one ACP daemon notice owes (state='pending'), at most once per notice: never
+    replaced, so a repeat can neither reset a delivered row nor add a second reply. Returns the id of
+    the notice's row, this one or the one already recorded."""
+    now, (pid, started) = time.time(), _owner_stamp()
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO delivery_obligations
+               (obligation_id, session_key, platform, chat_id, thread_id,
+                content, state, attempts, created_at, updated_at,
+                owner_pid, owner_started_at, adapter_profile, acp_update_id, acp_notice_event_id)
+               VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, 'default', ?, ?)""",
+            (obligation_id, session_key, platform, str(chat_id), str(thread_id) if thread_id else None,
+             content, now, now, pid, started, str(acp_update_id), acp_notice_event_id))
+        row = conn.execute("SELECT obligation_id FROM delivery_obligations WHERE acp_notice_event_id = ?",
+                           (acp_notice_event_id,)).fetchone()
+        _prune_unlocked(conn, now)
+    return row[0] if row else None
+
+
+def claim_notice_obligation(obligation_id: str, now: Optional[float] = None) -> Optional[dict[str, Any]]:
+    """Claim a notice reply for one send, the way the sweeps claim theirs: 'attempting', owned by this
+    process, ``attempts`` bumped. Returns the claimed row; ``{"not_before": t}`` for a refused send whose
+    retry is not due yet (a row whose owner incarnation is gone is adopted first, so this process's timer
+    owns it); None when nothing is owed now (delivered, blocked, abandoned, a dead chat, the attempts
+    spent, a live owner's last attempt, or a send in flight in a live process). A first send carries no
+    marker; a resend carries the one that says why it may be a duplicate."""
+    now, (pid, started) = now if now is not None else time.time(), _owner_stamp()
+    with _DB_LOCK, _transaction() as conn:
+        row = conn.execute(
+            """SELECT state, attempts, created_at, updated_at, owner_pid, owner_started_at, last_error,
+                      platform, chat_id, thread_id, content, acp_update_id, acp_notice_event_id
+               FROM delivery_obligations WHERE obligation_id = ? AND acp_notice_event_id IS NOT NULL""",
+            (obligation_id,)).fetchone()
+        if row is None:
+            return None
+        (state, attempts, created_at, updated_at, owner_pid, owner_started_at, last_error,
+         platform, chat_id, thread_id, content, update_id, event_id) = row
+        if state not in ("pending", "attempting", "failed"):
+            return None
+        if state == "attempting" and _owner_alive(owner_pid, owner_started_at):
+            return None
+        flood = state == "failed" and is_flood_error(last_error)
+        dead = state == "failed" and not flood and classify_dead_error(str(last_error or "").lower())
+        if dead or attempts >= MAX_ATTEMPTS or (now - created_at) > STALE_AFTER_SECONDS:
+            conn.execute("UPDATE delivery_obligations SET state='abandoned', updated_at=? WHERE obligation_id=?",
+                         (now, obligation_id))
+            _log_abandoned(obligation_id, platform, chat_id, state, attempts, created_at, now)
+            return None
+        if state == "failed":
+            # A live owner's row keeps the schedule ``pending_retries`` arms the runner's timer with (the
+            # last attempt is the boot's); a dead owner's row is a boot recovery, held only by a flood wait.
+            alive = _owner_alive(owner_pid, owner_started_at)
+            due = (retry_not_before(updated_at, last_error, attempts) if alive
+                   else flood_not_before(updated_at, last_error) if flood else now)
+            if due is None:
+                return None
+            if now < due:
+                if not alive and started is not None and owner_started_at is not None:
+                    # Adopted as ``sweep_recoverable`` adopts its flood rows: no attempt spent, state, error
+                    # and deadline kept. ``pending_retries`` lists only this process's rows, so a row left
+                    # to its dead owner would arm a timer that finds nothing and wait for another restart.
+                    # Only between two incarnations (pid + process start), the stamp ``pending_retries``
+                    # matches: without them the owner's death and this claim rest on the PID alone, and a
+                    # PID-only stamp reads as a live owner to the next restart on that PID. Not adopted, the
+                    # row is still claimed once its wait has passed, by whichever recovery point comes first.
+                    conn.execute(
+                        """UPDATE delivery_obligations SET owner_pid=?, owner_started_at=?
+                           WHERE obligation_id=? AND state='failed' AND attempts=?
+                             AND owner_pid IS ? AND owner_started_at IS ?""",
+                        (pid, started, obligation_id, attempts, owner_pid, owner_started_at))
+                return {"not_before": due}
+        cursor = conn.execute(
+            """UPDATE delivery_obligations
+               SET state='attempting', attempts=attempts+1, updated_at=?, owner_pid=?, owner_started_at=?,
+                   last_error=NULL
+               WHERE obligation_id=? AND state=? AND attempts=?""",
+            (now, pid, started, obligation_id, state, attempts))
+        if not cursor.rowcount:
+            return None
+    first = state == "pending" and attempts == 0
+    marker = None if first else FLOOD_MARKER if flood else RECONNECTED_MARKER if state == "failed" else RECOVERED_MARKER
+    return {"obligation_id": obligation_id, "chat_id": chat_id, "thread_id": thread_id, "content": content,
+            "acp_update_id": update_id, "acp_notice_event_id": event_id, "attempts": attempts + 1,
+            "marker": marker}
+
+
+def notice_obligation_state(obligation_id: str) -> tuple[Optional[str], Optional[str]]:
+    """A notice reply's state and the error it last settled with (a blocked row's reason)."""
+    with _DB_LOCK, _transaction() as conn:
+        row = conn.execute("SELECT state, last_error FROM delivery_obligations WHERE obligation_id = ?",
+                           (obligation_id,)).fetchone()
+    return (row[0], row[1]) if row else (None, None)
+
+
+def owed_notice_obligations() -> list[str]:
+    """Every notice reply not settled yet (pending, attempting or failed), oldest first. Whether one is
+    due, and whether this process may take it, is ``claim_notice_obligation``'s to decide."""
+    with _DB_LOCK, _transaction() as conn:
+        rows = conn.execute(
+            """SELECT obligation_id FROM delivery_obligations
+               WHERE acp_notice_event_id IS NOT NULL AND state IN ('pending', 'attempting', 'failed')
+               ORDER BY created_at""").fetchall()
+    return [row[0] for row in rows]
+
+
+def mark_blocked(obligation_id: str, reason: str, *, attempt: Optional[int] = None) -> bool:
+    """Settle a notice reply that must never be sent (its anchor is gone, its conversation replaced):
+    terminal, never claimed or swept again, ``reason`` kept in ``last_error``."""
+    return _update_state(obligation_id, "blocked", reason, attempt=attempt)
 
 
 def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
@@ -556,7 +677,8 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
     """This process's failed rows that still await redelivery, one entry per adapter identity with the
     earliest deadline (``not_before``). The runner arms one redelivery timer per entry, so a row adopted
     at boot, skipped because its wait had not passed, or rejected again is never stranded. Rows past the
-    attempts cap or stale cutoff are left for the sweeps to abandon."""
+    attempts cap or stale cutoff are left for the sweeps to abandon. An ACP notice reply counts too: the
+    timer's sweep leaves it to ``acp_daemon_notice.recover_owed``, which sends it with its anchor."""
     now, (pid, started) = now if now is not None else time.time(), _owner_stamp()
     if started is None:
         return []
@@ -564,7 +686,8 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
         rows = conn.execute(
             """SELECT platform, adapter_profile, updated_at, last_error, attempts, created_at
                FROM delivery_obligations
-               WHERE state='failed' AND owner_pid IS ? AND owner_started_at IS ? AND acp_update_id IS NULL""",
+               WHERE state='failed' AND owner_pid IS ? AND owner_started_at IS ?
+                 AND (acp_update_id IS NULL OR acp_notice_event_id IS NOT NULL)""",
             (pid, started)).fetchall()
     earliest: dict[tuple, float] = {}
     for platform, adapter_profile, updated_at, last_error, attempts, created_at in rows:
@@ -588,7 +711,7 @@ def _prune_unlocked(conn, now: float) -> None:
     # declaring a death before answer), so it outlives the ordinary retention and the row cap.
     conn.execute(
         """DELETE FROM delivery_obligations
-           WHERE state IN ('delivered', 'abandoned') AND updated_at < ?
+           WHERE state IN ('delivered', 'abandoned', 'blocked') AND updated_at < ?
              AND (acp_update_id IS NULL OR updated_at < ?)""",
         (now - _RETENTION_SECONDS, now - _ACP_RETENTION_SECONDS))
     total = conn.execute("SELECT COUNT(*) FROM delivery_obligations WHERE acp_update_id IS NULL").fetchone()[0]

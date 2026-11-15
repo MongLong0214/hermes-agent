@@ -579,7 +579,10 @@ class TestAcpRowsInTheLedger:
         try:
             stamp = time.time() - age
             conn.execute(
-                "INSERT INTO delivery_obligations VALUES (?, 'agent:main:telegram:dm:100200300', 'telegram',"
+                "INSERT INTO delivery_obligations (obligation_id, session_key, platform, chat_id, thread_id,"
+                " content, state, attempts, created_at, updated_at, owner_pid, owner_started_at, last_error,"
+                " adapter_profile, acp_update_id, delivered_message_ids)"
+                " VALUES (?, 'agent:main:telegram:dm:100200300', 'telegram',"
                 " '100200300', NULL, 'an answer', ?, ?, ?, ?, ?, ?, 'boom', 'default', ?, NULL)",
                 (obligation_id, state, attempts, stamp, stamp, owner[0], owner[1], update_id))
             conn.commit()
