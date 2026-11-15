@@ -75,8 +75,9 @@ def complete_acp_bootstrap(
     endpoint = environ.get(ENDPOINT_VAR)
     if endpoint is not None and (listen is None or f"{listen[0]}:{listen[1]}" != endpoint):
         raise AcpBootstrapError(f"the API server does not listen on {ENDPOINT_VAR}, where ACP reads this gateway")
-    # One-time: nothing this gateway starts later inherits it.
+    # One-time, both halves: a restarted gateway that inherited the socket alone would refuse to start.
     environ.pop(TOKEN_VAR, None)
+    environ.pop(SOCKET_VAR, None)
     nonce = secrets.token_hex(24)
     proof = hmac.new(token.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
     answer = _exchange(path, (json.dumps({"runtimeNonce": nonce, "runtimeProof": proof}) + "\n").encode("utf-8"))

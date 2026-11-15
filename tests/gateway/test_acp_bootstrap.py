@@ -20,6 +20,7 @@ from gateway.acp_bootstrap import (
     ENDPOINT_VAR, SOCKET_VAR, TOKEN_VAR, AcpBootstrapError, bootstrap_for_config, complete_acp_bootstrap,
 )
 from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.run_shutdown import GatewayShutdownMixin
 
 pytestmark = pytest.mark.platforms("posix")
 
@@ -164,3 +165,13 @@ def test_the_gateway_starts_only_when_its_api_server_is_the_endpoint_acp_reads(d
     assert len(acp.proofs) == 1
     assert "generation 1" in caplog.text
     assert TOKEN not in caplog.text and SECRET not in caplog.text
+
+
+def test_a_restarted_gateway_inherits_no_half_of_the_one_time_bootstrap(door, monkeypatch):
+    for name, value in launched().items():
+        monkeypatch.setenv(name, value)
+    door()
+    assert bootstrap_for_config(_config(18642)) is True
+    replacement = GatewayShutdownMixin._restart_watcher_env()
+    assert SOCKET_VAR not in replacement and TOKEN_VAR not in replacement
+    assert complete_acp_bootstrap(LISTEN, replacement) is None
