@@ -435,6 +435,42 @@ def test_a_reply_owed_when_the_process_died_is_sent_by_startup_recovery(ceo, mon
     assert ceo.post(body)[1]["delivery"] == {"state": "delivered"} and len(ceo.bot.calls) == 2
 
 
+def test_a_restart_inside_a_flood_wait_leaves_the_reply_to_the_new_processs_timer(ceo, monkeypatch):
+    """The process whose reply Telegram refused for 120 s dies inside the wait. Startup recovery adopts
+    the row without spending an attempt; the redelivery timer it arms sends it once the wait has passed."""
+    ceo.bot.refusals.append(FloodWait(120))
+    assert ceo.post(signed(ceo.gw))[1]["delivery"] == {"state": "owed"}
+    [(oid, *_)] = notice_rows(ceo.db)
+    assert ledger_row(ceo.db, oid) == ("failed", "flood_control:120")
+    with ceo.db._lock:  # the process that owned the row is gone
+        ceo.db._conn.execute("UPDATE delivery_obligations SET owner_pid = NULL, owner_started_at = NULL "
+                             "WHERE obligation_id = ?", (oid,))
+    monkeypatch.setattr(ingress, "_PROCESS_OWNER", None)
+    monkeypatch.setattr(ceo.runner, "_running", True)
+    monkeypatch.setattr(delivery_ledger, "FLOOD_RETRY_SLACK_SECONDS", 0.0)
+    timer = ("telegram", "default")
+
+    async def restart_then_wait_out_the_flood():
+        await ceo.runner._redeliver_pending_obligations()
+        [(attempts,)] = ceo.db._read_all("SELECT attempts FROM delivery_obligations WHERE obligation_id = ?",
+                                         (oid,))
+        during_wait = (len(ceo.bot.calls), attempts, ledger_row(ceo.db, oid),
+                       timer in getattr(ceo.runner, "_flood_redelivery_tasks", {}),
+                       [(r["platform"], r["profile"]) for r in delivery_ledger.pending_retries()])
+        age(ceo.db, oid, 125)  # the platform's 120 s have passed
+        ceo.runner._schedule_flood_redelivery(Platform.TELEGRAM)  # its deadline moved: the timer re-reads it
+        await asyncio.gather(*getattr(ceo.runner, "_flood_redelivery_tasks", {}).values())
+        return during_wait
+
+    # Nothing sent at startup, no attempt spent, and this process's timer is the one waiting for it.
+    assert asyncio.run(restart_then_wait_out_the_flood()) == \
+        (1, 1, ("failed", "flood_control:120"), True, [timer])
+    assert ledger_row(ceo.db, oid) == ("delivered", None)
+    assert replies(ceo.bot) == [(55, "answer #1"), (55, delivery_ledger.FLOOD_MARKER + "answer #1")]
+    assert ceo.bot.calls[1]["allow_sending_without_reply"] is False
+    assert len(ceo.turns) == 1
+
+
 # --- what a notice is not ---------------------------------------------------------------------------
 
 
@@ -469,6 +505,25 @@ def test_a_forged_or_malformed_notice_is_refused_before_any_claim(ceo, change, s
     assert ceo.post(body) == (status, {"error": code, "detail": code})
     assert ceo.turns == [] and ceo.bot.calls == []
     assert record(ceo.db, body["event_id"]) is None
+
+
+def test_an_origin_notice_is_one_body_of_up_to_64_kib(ceo):
+    """ACP sends a notice that carries an origin whole, never split into parts: a 20 KB one is answered
+    like any other; one over 64 KiB is refused before any claim, and its record says why."""
+    whole = signed(ceo.gw, text=notification_text(result="r" * 20_000))
+
+    status, answer = ceo.post(whole)
+
+    assert status == 200 and answer["delivery"] == {"state": "delivered"}
+    assert [turn.event.text for turn in ceo.turns] == [notices.LABEL + whole["text"]]
+    assert replies(ceo.bot) == [(55, "answer #1")]
+
+    huge = signed(ceo.gw, event_id="acp-notice:" + "c" * 64, text=notification_text("msg-c", result="r" * 70_000))
+    assert len(json.dumps(huge).encode()) > 64 * 1024
+    assert ceo.post(huge) == (413, {"error": "daemon_notice_too_large", "detail": "daemon_notice_too_large"})
+    assert (record(ceo.db, huge["event_id"])["state"], record(ceo.db, huge["event_id"])["reason"]) == \
+        ("refused", "daemon_notice_too_large")
+    assert len(ceo.turns) == 1 and len(ceo.bot.calls) == 1
 
 
 def test_the_events_route_still_refuses_a_notice(ceo):

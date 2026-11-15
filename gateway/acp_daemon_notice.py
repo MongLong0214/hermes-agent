@@ -3,9 +3,10 @@
 ``POST /v1/canonical-surface/daemon-notices`` (``api_server_canonical``) hands its body here. The notice
 has its own closed parser (``/events`` and ``CanonicalIngressEvent`` are unchanged and still refuse
 it); its HMAC is checked with the ACP↔Hermes lane secret and its destination must be this gateway's
-current CEO identity, both before anything is claimed. The CEO turn then runs once on the existing
-binding through ``CanonicalReceiptCoordinator``, keyed by the notice's ``event_id``, as a peer turn
-whose author is ``acp-daemon``: quoted data, never owner speech, never an ``/acp`` admission.
+current CEO identity, both before anything is claimed. A notice is one body of at most 64 KiB; an
+authentic larger one is refused (413) and recorded ``refused``, nothing run. The CEO turn then runs once
+on the existing binding through ``CanonicalReceiptCoordinator``, keyed by the notice's ``event_id``, as a
+peer turn whose author is ``acp-daemon``: quoted data, never owner speech, never an ``/acp`` admission.
 
 The answer goes to Telegram only as a reply to the owner's original ``/acp`` message, and only when the
 notice's signed origin (``turn_request_id``, ``update_id``) names a receipt this gateway holds COMPLETED
@@ -71,7 +72,10 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _UPDATE_ID = re.compile(r"[1-9][0-9]{0,15}\Z")
 _SINGLE_PART = re.compile(r"ACP notification (\S+) part 1/1: ")
 _MAX_ID_CHARS = 256
-_MAX_TEXT_CHARS = 16_384
+# ACP sends a notice that carries an origin as ONE body, never split into parts (``notice_origin`` reads
+# only ``part 1/1``), so the whole body is bounded here rather than its text by the canonical event cap.
+_MAX_BODY_BYTES = 64 * 1024
+_TOO_LARGE = "daemon_notice_too_large"
 _RECORD_PREFIX = "acp-daemon-notice:v1:"
 _PRE_CLAIM = frozenset({"canonical_binding_stale", "canonical_agent_replaced", "canonical_turn_busy",
                         "canonical_runtime_refused", "canonical_envelope_escape",
@@ -121,7 +125,8 @@ def _bounded(value: Any, limit: int) -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class DaemonNotice:
-    """One closed ``acp-daemon-notice/v1`` body: exactly its eight fields, constants exact."""
+    """One closed ``acp-daemon-notice/v1`` body: exactly its eight fields, constants exact. Its size is
+    ``receive``'s to bound, after the signature, so an authentic oversized notice is refused on record."""
 
     event_id: str
     destination: dict
@@ -141,7 +146,7 @@ class DaemonNotice:
             raise ValueError("daemon_notice_invalid")
         text = body["text"]
         if (not _bounded(body["event_id"], _MAX_ID_CHARS) or not isinstance(text, str) or not text.strip()
-                or len(text) > _MAX_TEXT_CHARS or not isinstance(body["payload_digest"], str)
+                or not isinstance(body["payload_digest"], str)
                 or not _DIGEST.fullmatch(body["payload_digest"]) or not isinstance(body["signature"], str)
                 or not _SIGNATURE.fullmatch(body["signature"])):
             raise ValueError("daemon_notice_invalid")
@@ -273,12 +278,26 @@ async def receive(runner: Any, raw: bytes) -> tuple[int, dict]:
         return _refusal(409, "canonical_event_uncertain")
     _IN_FLIGHT.add(notice.event_id)
     try:
+        if len(raw) > _MAX_BODY_BYTES:
+            return _too_large(db, notice, len(raw))
         return await _serve(runner, db, binding, notice)
     except Exception:
         logger.exception("ACP daemon notice %r failed; reporting uncertainty", notice.event_id[:96])
         return _refusal(409, "canonical_event_uncertain")
     finally:
         _IN_FLIGHT.discard(notice.event_id)
+
+
+def _too_large(db: Any, notice: DaemonNotice, size: int) -> tuple[int, dict]:
+    """An authentic notice over the body limit, refused before any claim (nothing ran). Its record says
+    why, unless the event already has one; ``refused`` stays claimable by a resend that fits."""
+    refused = json.dumps({"v": 1, "state": "refused", "reason": _TOO_LARGE,
+                          "payload_digest": notice.payload_digest}, sort_keys=True)
+    db.claim_meta_once(_record_key(notice.event_id), refused, proven_db_path=db.db_path,
+                       proven_db_identity=db._db_file_identity)
+    logger.warning("ACP daemon notice %r refused: its %d-byte body is over the %d-byte limit",
+                   notice.event_id[:96], size, _MAX_BODY_BYTES)
+    return _refusal(413, _TOO_LARGE)
 
 
 async def _serve(runner: Any, db: Any, binding: Any, notice: DaemonNotice) -> tuple[int, dict]:

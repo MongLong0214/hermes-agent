@@ -331,9 +331,10 @@ def record_notice_obligation(*, obligation_id: str, session_key: str, platform: 
 def claim_notice_obligation(obligation_id: str, now: Optional[float] = None) -> Optional[dict[str, Any]]:
     """Claim a notice reply for one send, the way the sweeps claim theirs: 'attempting', owned by this
     process, ``attempts`` bumped. Returns the claimed row; ``{"not_before": t}`` for a refused send whose
-    retry is not due yet; None when nothing is owed now (delivered, blocked, abandoned, a dead chat, the
-    attempts spent, a live owner's last attempt, or a send in flight in a live process). A first send
-    carries no marker; a resend carries the one that says why it may be a duplicate."""
+    retry is not due yet (a dead owner's such row is adopted first, so this process's timer owns it); None
+    when nothing is owed now (delivered, blocked, abandoned, a dead chat, the attempts spent, a live
+    owner's last attempt, or a send in flight in a live process). A first send carries no marker; a
+    resend carries the one that says why it may be a duplicate."""
     now, (pid, started) = now if now is not None else time.time(), _owner_stamp()
     with _DB_LOCK, _transaction() as conn:
         row = conn.execute(
@@ -359,11 +360,21 @@ def claim_notice_obligation(obligation_id: str, now: Optional[float] = None) -> 
         if state == "failed":
             # A live owner's row keeps the schedule ``pending_retries`` arms the runner's timer with (the
             # last attempt is the boot's); a dead owner's row is a boot recovery, held only by a flood wait.
-            due = (retry_not_before(updated_at, last_error, attempts) if _owner_alive(owner_pid, owner_started_at)
+            alive = _owner_alive(owner_pid, owner_started_at)
+            due = (retry_not_before(updated_at, last_error, attempts) if alive
                    else flood_not_before(updated_at, last_error) if flood else now)
             if due is None:
                 return None
             if now < due:
+                if not alive:
+                    # Adopted as ``sweep_recoverable`` adopts its flood rows: no attempt spent, state, error
+                    # and deadline kept. ``pending_retries`` lists only this process's rows, so a row left
+                    # to its dead owner would arm a timer that finds nothing and wait for another restart.
+                    conn.execute(
+                        """UPDATE delivery_obligations SET owner_pid=?, owner_started_at=?
+                           WHERE obligation_id=? AND state='failed' AND attempts=?
+                             AND owner_pid IS ? AND owner_started_at IS ?""",
+                        (pid, started, obligation_id, attempts, owner_pid, owner_started_at))
                 return {"not_before": due}
         cursor = conn.execute(
             """UPDATE delivery_obligations
