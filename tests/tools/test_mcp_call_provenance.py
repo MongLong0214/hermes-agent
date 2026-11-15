@@ -196,3 +196,67 @@ def test_caller_supplied_provenance_never_reaches_the_server(call_mcp):
     sent = _as("peer", call_mcp, forged)
     assert sent["arguments"] == {"q": 1}
     assert _provenance(sent)["principal"] == "peer"
+
+
+@pytest.fixture
+def acp_turn(tmp_path):
+    """An ``/acp`` admission whose PENDING receipt names turn ``turn-1``, persisted on a real SessionDB as
+    ``acp_managed_ingress.admit`` claims it, and a runner of *fn* with a turn event bound."""
+    from gateway import acp_turn_receipts as receipts
+    from gateway.acp_managed_ingress import Admission
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "state.db")
+    proof = {"proven_db_path": db.db_path, "proven_db_identity": db._db_file_identity}
+    assert receipts.claim_pending(db, 41, message_id="7", turn_request_id="turn-1", receipt_identity={}, **proof)[0]
+    admission = Admission(update_id=41, db=db, proof=proof, task_text="t", turn={"turnRequestId": "turn-1"},
+                          session_key="k", lineage_root_digest="sha256:" + "0" * 64)
+
+    def _run(event, principal, fn, *args):
+        from gateway.session_context import _SESSION_TURN_EVENT
+
+        def _bound():
+            _SESSION_TURN_EVENT.set(event)
+            return _as(principal, fn, *args)
+        return contextvars.copy_context().run(_bound)
+
+    try:
+        yield admission, _run
+    finally:
+        db.close()
+
+
+def test_an_acp_admitted_owner_turn_names_its_turn_from_the_persisted_receipt(call_mcp, acp_turn):
+    admission, run = acp_turn
+    sent = run(SimpleNamespace(_acp_admission=admission), "owner", call_mcp)
+    assert _provenance(sent)["turn_request_id"] == "turn-1"
+
+
+@pytest.mark.parametrize("case", ["peer", "ordinary", "follow-up", "settled", "unclaimed", "unreadable"])
+def test_no_other_call_names_a_turn(call_mcp, acp_turn, case):
+    """A peer's turn, an ordinary owner turn, a follow-up queued behind the managed turn (it runs under its
+    own event), and a receipt that is settled, never claimed or unreadable send no ``turn_request_id``."""
+    from contextlib import nullcontext
+
+    from gateway import acp_turn_receipts as receipts
+    from gateway.session_context import scoped_turn_actor
+
+    admission, run = acp_turn
+    if case == "settled":
+        assert receipts.settle_aborted(admission.db, 41, reason_code="X", **admission.proof)
+    elif case == "unclaimed":
+        admission.update_id = 42
+    elif case == "unreadable":
+        admission.db = SimpleNamespace(get_meta=_broken)
+    managed = SimpleNamespace(_acp_admission=admission)
+    if case == "follow-up":
+        def _follow_up():
+            follow_up = SimpleNamespace(user_id="1", user_name="u")
+            with scoped_turn_actor(follow_up, SimpleNamespace(running_follow_up=lambda _event: nullcontext())):
+                return call_mcp()
+        sent = run(managed, "owner", _follow_up)
+    else:
+        sent = run(SimpleNamespace() if case == "ordinary" else managed, "peer" if case == "peer" else "owner",
+                   call_mcp)
+    assert "turn_request_id" not in _provenance(sent)
+    assert _provenance(sent)["principal"] == ("peer" if case == "peer" else "owner")

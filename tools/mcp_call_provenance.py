@@ -44,14 +44,37 @@ def _turn_principal() -> str:
         return "peer"
 
 
+def _admitted_turn_request_id() -> Optional[str]:
+    """The ACP turn this turn runs as: ``turn_request_id`` from the receipt the managed ``/acp`` admission
+    persisted for the turn's own event, while that receipt is still PENDING. None for any other turn (its
+    event carries no admission — a queued follow-up runs under its own event) and whenever the receipt is
+    unreadable, settled, or names no turn: an id is only ever read back, never made up."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+
+    admission = getattr(_SESSION_TURN_EVENT.get(), "_acp_admission", None)
+    if admission is None:
+        return None
+    try:
+        from gateway import acp_turn_receipts as receipts
+        receipt = receipts.decode(admission.db.get_meta(receipts.receipt_key(admission.update_id)),
+                                  admission.update_id)
+    except Exception:
+        logger.warning("MCP call provenance: ACP turn receipt unreadable; turn_request_id omitted", exc_info=True)
+        return None
+    turn = receipt.turn_request_id
+    return turn if receipt.status == "PENDING" and isinstance(turn, str) and turn else None
+
+
 def build_call_provenance() -> dict[str, Any]:
     """The call-time provenance block, derived only from host context. Every key is always present, so a
-    fail-closed consumer never has to read a missing key as "trust it". ``lineage_root_digest`` stays None
-    until this tree has a target-binding store to commit the digest to."""
+    fail-closed consumer never has to read a missing key as "trust it" — except ``turn_request_id``, which
+    an owner turn admitted through ACP's ``/acp`` lane carries (:func:`_admitted_turn_request_id`) and every
+    other call omits. ``lineage_root_digest`` stays None until this tree has a target-binding store to
+    commit the digest to."""
     from gateway.session_context import get_session_env
     from tools.approval_context import get_delegation_depth
 
-    return {
+    provenance = {
         "session_id": get_session_env("HERMES_SESSION_ID", ""),
         "session_key": get_session_env("HERMES_SESSION_KEY", ""),
         "platform": get_session_env("HERMES_SESSION_PLATFORM", ""),
@@ -62,3 +85,6 @@ def build_call_provenance() -> dict[str, Any]:
         "delegation_depth": get_delegation_depth(),
         "lineage_root_digest": None,
     }
+    if provenance["principal"] == "owner" and (turn_request_id := _admitted_turn_request_id()) is not None:
+        provenance["turn_request_id"] = turn_request_id
+    return provenance
