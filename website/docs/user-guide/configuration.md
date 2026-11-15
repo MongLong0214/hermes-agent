@@ -1308,6 +1308,16 @@ Sessions that are mid-turn, the `protect_recent` most recently used ones, and an
 Agent cache pressure: anon RSS 6802MB over budget 6656MB — evicting 5 LRU session(s): ...
 ```
 
+## Canonical Peer Tools
+
+`gateway.canonical_peer_tools` lists the tools a canonical peer turn may run. With the empty default, a peer turn runs no tools. The gateway reads it fresh from disk for each tool batch, so you do not need to restart after editing it. A batch runs only when every call in it is allowed; one refused call refuses the whole batch.
+
+- `gateway.canonical_peer_tools.binding` — the `canonical_surface_bindings` name whose verified peer turns get these tools (default `""` = none).
+- `gateway.canonical_peer_tools.mcp_server` — the MCP server whose native tools `read` and `mutate` name; a listed tool must be one of its tools and must run without an approval prompt (default `""` = none).
+- `gateway.canonical_peer_tools.read` — tool names allowed with any arguments (default `[]`).
+- `gateway.canonical_peer_tools.mutate` — `{tool: {argument: [exact string values]}}`: allowed only when every constrained argument is present and equals one of its listed values; `{}` as a tool's entry allows any arguments; `mutate` wins over `read` (default `{}`).
+- `gateway.canonical_peer_tools.local` — built-in tools outside the MCP server; only `vision_analyze` is accepted, as `{vision_analyze: {urls: [http(s) bases], roots: [absolute dirs]}}`, and its `image_url` must resolve under one of them, including every redirect hop (default `{}`).
+
 ## Context Engine
 
 The context engine controls how conversations are managed when approaching the model's token limit. The built-in `compressor` engine uses lossy summarization (see [Context Compression](../developer-guide/context-compression-and-caching.md)). Plugin engines can replace it with alternative strategies.
@@ -3187,6 +3197,7 @@ delegation:
   orchestrator_enabled: true                # Global kill switch. When false, role="orchestrator" is ignored and every child is forced to leaf regardless of max_spawn_depth.
   oneshot_max_children: 2                   # Total subagents a one-shot run (hermes chat -q / --oneshot) may spawn; 0 = unlimited. Interactive and gateway sessions are never capped by this.
   gateway_mode: auto                        # Gateway sessions: auto | inline | background. auto = join children inside the turn (one answer) on a messaging chat whose display.interim_assistant_messages is off. See Subagent Delegation → Messaging chats without interim messages.
+  completion_delivery: wake                 # How a background delegation's result reaches a messaging chat: wake (default) = starts a new agent turn when it lands; quiet = recorded in the conversation for the next user message, with a one-line notice and no model call. Unknown values fall back to wake.
 ```
 
 **Delegation strategy (`backend`):** `delegation.backend` picks the strategy plugin that decides each subagent's route. `default` follows the keys below (or the parent's route when they are empty). Plugin strategies such as `model_map` (a named model per task) and `profile_routes` (a Hermes profile per task) read their settings from `delegation.backends.<backend name>`. A backend whose plugin is missing or disabled fails closed: `delegate_task` returns a tool error naming it and the fix (`/delegation default`, or `hermes config set delegation.backend default`) instead of running children on another route. A backend route without its own `fallback_providers` uses `delegation.fallback_providers`. See [Subagent Delegation → Delegation strategies](features/delegation.md#delegation-strategies-delegationbackend).
