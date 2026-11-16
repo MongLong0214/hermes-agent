@@ -1910,6 +1910,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     )
                 except Exception as e:
                     logger.warning("Failed to send first response before queued message: %s", e)
+                    if _owed is not None:
+                        _owed.release()  # its finish never comes: the reply stays owed to a later start
                 else:
                     # One source of truth for "this turn's final already reached the chat": the normal
                     # completion path (`_hmwa_deliver_turn_response`) consults ``already_sent`` on the

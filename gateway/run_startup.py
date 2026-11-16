@@ -821,6 +821,7 @@ class GatewayStartupMixin:
         ``hermes gateway deliveries resume``, and the attachments it still owes sent through the
         validated-snapshot sender, each tried a bounded number of starts, then parked."""
         from gateway.delivery_ledger import InboundObligation, owed_authority_replies
+        from gateway.platforms.base import claim_owed_reply, owed_reply_in_flight
         from gateway.session_identity import restore_identity
         try:
             owed = await asyncio.to_thread(owed_authority_replies)
@@ -838,6 +839,8 @@ class GatewayStartupMixin:
                 continue
             if item["obligation_id"] in resumed or (platform is not None and source.platform != platform):
                 continue
+            if owed_reply_in_flight(self, item["obligation_id"]):
+                continue  # a live send of this process is delivering it now; a later start owes what it leaves
             try:
                 # The bot that received the message, as an inbound record's re-admission restores it: with that
                 # identity pinned, delivery fails closed while that bot is offline, never another bot of the
@@ -851,18 +854,24 @@ class GatewayStartupMixin:
             if not isinstance(adapter, BasePlatformAdapter):
                 continue  # its bot is offline: the reconnect re-calls this
             resumed.add(item["obligation_id"])
-            due.append((InboundObligation.to(item["session_key"], item["answer_ref"], source), source, adapter))
+            # Claimed as this pass's own delivery for as long as it runs (claim_owed_reply).
+            due.append((InboundObligation.to(item["session_key"], item["answer_ref"], source), source, adapter,
+                        claim_owed_reply(self, item["obligation_id"])))
         if not due:
             return
-        with _log_suppressed(logging.WARNING, "Redelivering owed replies failed: %s"):
-            await self._redeliver_pending_obligations()
-        for obligation, source, adapter in due:
-            with _log_suppressed(logging.WARNING, "Reactivating an owed reply's expired text failed: %s",
-                                 exc_info=True):
-                await self._reactivate_expired_reply(obligation)
-            with _log_suppressed(logging.WARNING, "Redelivering an owed reply's attachments failed: %s",
-                                 exc_info=True):
-                await self._redeliver_owed_attachments(obligation, source, adapter)
+        try:
+            with _log_suppressed(logging.WARNING, "Redelivering owed replies failed: %s"):
+                await self._redeliver_pending_obligations()
+            for obligation, source, adapter, _release in due:
+                with _log_suppressed(logging.WARNING, "Reactivating an owed reply's expired text failed: %s",
+                                     exc_info=True):
+                    await self._reactivate_expired_reply(obligation)
+                with _log_suppressed(logging.WARNING, "Redelivering an owed reply's attachments failed: %s",
+                                     exc_info=True):
+                    await self._redeliver_owed_attachments(obligation, source, adapter)
+        finally:
+            for *_rest, release in due:
+                release()
 
     def _inbound_record_target(self, record: dict):
         """``(event, adapter)``: the stored event, its routing identity restored from the record's

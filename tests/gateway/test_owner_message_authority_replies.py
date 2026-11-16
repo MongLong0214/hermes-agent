@@ -219,3 +219,34 @@ async def test_a_streamed_authority_reply_uploads_each_attachment_as_the_bytes_i
     await _wait_for(lambda: not adapter._background_tasks and _statuses(authority).get(_TEXT) == 'terminal', 15)
     assert uploads == [b'FIRST']
     assert _components() == [('text', 'delivered'), ('media', 'delivered'), ('media', 'blocked')]
+
+
+@pytest.mark.asyncio
+async def test_a_reconnect_never_redelivers_an_attachment_the_live_reply_is_still_uploading(monkeypatch, tmp_path):
+    from gateway import delivery_ledger as ledger
+
+    path = tmp_path / 'report.pdf'
+    path.write_bytes(b'REPORT')
+    _media_policy(monkeypatch, strict=True, allow=tmp_path)
+    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'fixture-user')
+    process = await _process(monkeypatch, 'first', [])
+    runner, adapter, authority = process
+    await _answering(monkeypatch, process, f'answer\nMEDIA:{path}')
+    held, release, uploads = asyncio.Event(), asyncio.Event(), []
+
+    async def document(*, chat_id, file_path, **kwargs):
+        uploads.append(Path(file_path).read_bytes())
+        if len(uploads) == 1:
+            held.set()
+            await release.wait()
+        return SendResult(success=True, message_id='doc')
+    monkeypatch.setattr(adapter, 'send_document', document)
+    source = adapter.build_source(chat_id='owner-chat', chat_type='dm', user_id='fixture-user')
+    await adapter.handle_message(MessageEvent(text=_TEXT, source=source, message_id='m1'))
+    await asyncio.wait_for(held.wait(), 10)
+    assert [reply['obligation_id'] for reply in ledger.owed_authority_replies()]  # owed while it uploads
+    await runner._resume_authority_replies()  # a reconnect's recovery while the upload is in flight
+    release.set()
+    await _wait_for(lambda: not adapter._background_tasks and _statuses(authority).get(_TEXT) == 'terminal', 15)
+    assert uploads == [b'REPORT']
+    assert _components() == [('text', 'delivered'), ('media', 'delivered')]
