@@ -12,6 +12,7 @@ Real GatewayRunner, adapter, SessionAuthority, drain and ``execute_admission`` o
 agent turn is a stand-in.
 """
 import asyncio
+import secrets
 from pathlib import Path
 
 import pytest
@@ -150,7 +151,7 @@ async def test_an_authority_reply_past_its_retry_bound_is_parked_until_an_explic
     async def start():  # one later start's resumption of owed replies (on connect), by a new process
         with ledger._transaction() as conn:
             conn.execute('UPDATE delivery_obligations SET owner_pid=-1, owner_started_at=NULL')
-        runner._authority_replies_resumed = set()
+        runner._reply_incarnation = secrets.token_hex(8)  # the next process's incarnation: the old claim is dead
         runner._schedule_resume_pending_sessions()
         await _wait_for(lambda: all(t.done() for t in runner._background_tasks), 15)
 
@@ -172,6 +173,8 @@ async def test_an_authority_reply_past_its_retry_bound_is_parked_until_an_explic
     await start()
     [sent] = adapter.sent  # once, marked as a possible duplicate, as every reactivated send is
     assert sent.endswith('\n\nanswer') and _components() == [('text', 'delivered')]
+    from gateway.authority_replies import records
+    assert records(authority.db) == []  # its owed row went once the reply read back complete
 
 
 @pytest.mark.asyncio
@@ -250,3 +253,5 @@ async def test_a_reconnect_never_redelivers_an_attachment_the_live_reply_is_stil
     await _wait_for(lambda: not adapter._background_tasks and _statuses(authority).get(_TEXT) == 'terminal', 15)
     assert uploads == [b'REPORT']
     assert _components() == [('text', 'delivered'), ('media', 'delivered')]
+    from gateway.authority_replies import records
+    assert records(authority.db) == []  # the live send released the row written with the answer

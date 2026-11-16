@@ -341,13 +341,33 @@ AUTHORITY_REPLY = "authority_reply"
 
 
 def authority_reply_target(answer_ref: str, session_key: str, source: Any, *,
-                           transport_profile: Optional[str]) -> Dict[str, Any]:
-    """The ``AUTHORITY_REPLY`` payload of a reply owed under an admission: the reply, its destination, and
-    the bot that received the message (*transport_profile*), the one every later send of it must use."""
+                           transport_profile: Optional[str], owner: Optional[str] = None) -> Dict[str, Any]:
+    """The ``AUTHORITY_REPLY`` payload of a reply owed under an admission: the reply, its destination, the
+    bot that received the message (*transport_profile*), the one every later send of it must use, and the
+    claim of the runtime incarnation sending it (*owner*, gateway/authority_replies.py), stored in the
+    same transaction as the component it rides on."""
     return {"answer_ref": answer_ref, "session_key": session_key,
             "platform": str(getattr(source.platform, "value", source.platform)), "chat_id": source.chat_id,
             "thread_id": getattr(source, "thread_id", None), "profile": getattr(source, "profile", None),
-            "transport_profile": transport_profile}
+            "transport_profile": transport_profile, "owner": owner}
+
+
+def adopt_authority_components(obligation_id: str, owner: str, *, expected: Any = ...) -> int:
+    """Claim the stored components of the reply under *obligation_id* for *owner*: all of them, or (with
+    *expected*) only while their current claim is exactly that one. Returns how many changed."""
+    with _DB_LOCK, _transaction() as conn:
+        if expected is ...:
+            cursor = conn.execute(
+                """UPDATE delivery_components SET payload=json_set(payload, '$.authority_reply.owner', ?)
+                   WHERE obligation_id=? AND json_extract(payload, '$.authority_reply') IS NOT NULL""",
+                (owner, obligation_id))
+        else:
+            cursor = conn.execute(
+                """UPDATE delivery_components SET payload=json_set(payload, '$.authority_reply.owner', ?)
+                   WHERE obligation_id=? AND json_extract(payload, '$.authority_reply') IS NOT NULL
+                     AND json_extract(payload, '$.authority_reply.owner') IS ?""",
+                (owner, obligation_id, expected))
+        return cursor.rowcount
 
 
 def owed_authority_replies() -> List[Dict[str, Any]]:

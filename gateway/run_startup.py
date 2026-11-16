@@ -813,70 +813,120 @@ class GatewayStartupMixin:
             tasks.append(task)
 
     async def _resume_authority_replies(self, platform=None) -> None:
-        """The owner-message replies session authority turns gave that are still owed
-        (delivery_ledger.owed_authority_replies; no inbound record holds them): each, once per process and
-        once its bot is connected (re-called on reconnect, scoped to ``platform``), gets what a stored
-        message's reply gets from a later start (``_settle_stored_inbound``): the ledger redelivered, a text
-        whose retry budget is spent reactivated a bounded number of starts and then parked until
-        ``hermes gateway deliveries resume``, and the attachments it still owes sent through the
-        validated-snapshot sender, each tried a bounded number of starts, then parked."""
-        from gateway.delivery_ledger import InboundObligation, owed_authority_replies
-        from gateway.platforms.base import claim_owed_reply, owed_reply_in_flight
-        from gateway.session_identity import restore_identity, transport_profile_of
+        """Deliver the owner-message replies session authority turns still owe, discovered from the store,
+        never from active-turn markers (gateway/authority_replies.py): every owed row written with a
+        terminal answer, and every reply whose stored components carry a claim. One whose claim is held by a
+        live incarnation is skipped (its live send is delivering it); one whose owner is gone is adopted by
+        this incarnation (compare-and-set) once the bot that received the message is connected (re-called on
+        reconnect, scoped to ``platform``), then gets what a stored message's reply gets from a later start:
+        its components stored from the owed row when no send stored them, its text ledgered when no row
+        holds it, the ledger redelivered, an expired text reactivated a bounded number of starts and then
+        parked until ``hermes gateway deliveries resume``, and the attachments it still owes sent through the
+        validated-snapshot sender, each tried a bounded number of starts, then parked. An owed row goes once
+        its reply reads back complete."""
+        from gateway import authority_replies
+        from gateway.delivery_ledger import (
+            InboundObligation, adopt_authority_components, owed_authority_replies, record_components)
+        from gateway.session_authorities import all_authorities
+        from gateway.session_identity import transport_profile_of
+        mine = authority_replies.reply_owner(self)
+        due, governed = [], set()
+        for authority in all_authorities(self):
+            try:
+                rows = await asyncio.to_thread(authority_replies.records, authority.db)
+            except Exception:
+                logger.warning("Could not list the replies %s owes; none resumed from it",
+                               getattr(authority, "profile_id", "?"), exc_info=True)
+                continue
+            for key, decoded, raw in rows:
+                target = decoded["target"]
+                source, adapter = self._authority_reply_destination(target, platform)
+                obligation = InboundObligation.to(target.get("session_key"), decoded.get("answer_ref"), source) \
+                    if source is not None else None
+                if obligation is not None:
+                    governed.add(obligation.obligation_id)
+                if (adapter is None or authority_replies.owner_alive(target.get("owner"), self)):
+                    continue  # its bot is offline (the reconnect re-calls this), or a live send owns it
+                adopted = await asyncio.to_thread(authority_replies.adopt, authority.db, key, raw, decoded, mine)
+                if adopted is None:
+                    continue
+                # Its components, as the answer was committed with, unless a send already stored them; then
+                # every stored component is this incarnation's.
+                await asyncio.to_thread(record_components, obligation.obligation_id, adopted["components"])
+                await asyncio.to_thread(adopt_authority_components, obligation.obligation_id, mine)
+                due.append((obligation, source, adapter, (authority.db, key)))
         try:
             owed = await asyncio.to_thread(owed_authority_replies)
         except Exception:
             logger.warning("Could not list the replies session authority turns still owe; none resumed", exc_info=True)
-            return
-        resumed = self.__dict__.setdefault("_authority_replies_resumed", set())
-        due = []
+            owed = []
         for item in owed:
-            try:
-                source = SessionSource(platform=Platform(item["platform"]), chat_id=str(item["chat_id"]),
-                                       thread_id=item.get("thread_id"), profile=item.get("profile"))
-            except (KeyError, TypeError, ValueError):
-                logger.warning("Owed reply %s names no deliverable chat; it stays", item.get("obligation_id"))
+            if item["obligation_id"] in governed or authority_replies.owner_alive(item.get("owner"), self):
                 continue
-            if item["obligation_id"] in resumed or (platform is not None and source.platform != platform):
+            source, adapter = self._authority_reply_destination(item, platform)
+            if adapter is None:
                 continue
-            if owed_reply_in_flight(self, item["obligation_id"]):
-                continue  # a live send of this process is delivering it now; a later start owes what it leaves
-            try:
-                # The bot that received the message, as an inbound record's re-admission restores it: with that
-                # identity pinned, delivery fails closed while that bot is offline, never another bot of the
-                # runtime the message was routed to.
-                restore_identity(source, runner=self, transport_profile=item.get("transport_profile"))
-            except Exception:
-                logger.warning("Owed reply %s: its receiving bot could not be restored; it stays owed",
-                               item["obligation_id"], exc_info=True)
-                continue
-            adapter = self._delivery_adapter_for(source)
-            if not isinstance(adapter, BasePlatformAdapter):
-                continue  # its bot is offline: the reconnect re-calls this
-            resumed.add(item["obligation_id"])
-            # Claimed as this pass's own delivery for as long as it runs (claim_owed_reply).
-            due.append((InboundObligation.to(item["session_key"], item["answer_ref"], source), source, adapter,
-                        claim_owed_reply(self, item["obligation_id"])))
+            if not await asyncio.to_thread(adopt_authority_components, item["obligation_id"], mine,
+                                           expected=item.get("owner")):
+                continue  # another incarnation took it first
+            due.append((InboundObligation.to(item["session_key"], item["answer_ref"], source), source, adapter, None))
         if not due:
             return
+        for obligation, source, _adapter, _row in due:
+            with _log_suppressed(logging.WARNING, "Owing a stored reply's text failed: %s", exc_info=True):
+                await self._owe_stored_reply_text(
+                    obligation.obligation_id, obligation.session_key, source, since=0.0,
+                    adapter_profile=transport_profile_of(source))
+        with _log_suppressed(logging.WARNING, "Redelivering owed replies failed: %s"):
+            await self._redeliver_pending_obligations()
+        for obligation, source, adapter, row in due:
+            with _log_suppressed(logging.WARNING, "Reactivating an owed reply's expired text failed: %s",
+                                 exc_info=True):
+                await self._reactivate_expired_reply(obligation)
+            with _log_suppressed(logging.WARNING, "Redelivering an owed reply's attachments failed: %s",
+                                 exc_info=True):
+                await self._redeliver_owed_attachments(obligation, source, adapter)
+            if row is not None:
+                with _log_suppressed(logging.WARNING, "Settling an owed reply row failed: %s", exc_info=True):
+                    await self._release_if_complete(obligation, *row)
+
+    def _authority_reply_destination(self, target: dict, platform=None) -> tuple:
+        """``(source, adapter)`` of an owed reply: its chat, with the identity of the bot that received the
+        message restored, and that bot's adapter; ``(source, None)`` while that bot is offline or outside
+        ``platform``, ``(None, None)`` when the reply names no deliverable chat. With the identity pinned,
+        delivery fails closed while that bot is offline, never borrowed by another bot."""
+        from gateway.session_identity import restore_identity
         try:
-            for obligation, source, _adapter, _release in due:
-                with _log_suppressed(logging.WARNING, "Owing a stored reply's text failed: %s", exc_info=True):
-                    await self._owe_stored_reply_text(
-                        obligation.obligation_id, obligation.session_key, source, since=0.0,
-                        adapter_profile=transport_profile_of(source))
-            with _log_suppressed(logging.WARNING, "Redelivering owed replies failed: %s"):
-                await self._redeliver_pending_obligations()
-            for obligation, source, adapter, _release in due:
-                with _log_suppressed(logging.WARNING, "Reactivating an owed reply's expired text failed: %s",
-                                     exc_info=True):
-                    await self._reactivate_expired_reply(obligation)
-                with _log_suppressed(logging.WARNING, "Redelivering an owed reply's attachments failed: %s",
-                                     exc_info=True):
-                    await self._redeliver_owed_attachments(obligation, source, adapter)
-        finally:
-            for *_rest, release in due:
-                release()
+            source = SessionSource(platform=Platform(target["platform"]), chat_id=str(target["chat_id"]),
+                                   thread_id=target.get("thread_id"), profile=target.get("profile"))
+            restore_identity(source, runner=self, transport_profile=target.get("transport_profile"))
+        except Exception:
+            logger.warning("Owed reply %s names no deliverable chat; it stays", target.get("answer_ref"))
+            return None, None
+        if platform is not None and source.platform != platform:
+            return source, None
+        adapter = self._delivery_adapter_for(source)
+        return source, adapter if isinstance(adapter, BasePlatformAdapter) else None
+
+    async def _release_if_complete(self, obligation: Any, db: Any, key: str) -> None:
+        from gateway import authority_replies
+        from gateway.delivery_ledger import COMPLETE, inbound_completion
+        state, _reply = await asyncio.to_thread(inbound_completion, obligation)
+        if state == COMPLETE:
+            await asyncio.to_thread(authority_replies.release, db, key)
+
+    async def _release_authority_reply(self, admission_id: str, session_key: str, source: Any) -> None:
+        """The live send of admission *admission_id*'s reply ended: its owed row goes from whichever session
+        authority's store holds it once the reply reads back complete; otherwise it stays, claimed by this
+        incarnation, for the next start."""
+        from gateway.authority_replies import record_key
+        from gateway.delivery_ledger import InboundObligation, authority_answer_ref
+        from gateway.session_authorities import all_authorities
+        obligation = InboundObligation.to(session_key, authority_answer_ref(admission_id), source)
+        for authority in all_authorities(self):
+            if await asyncio.to_thread(authority.db._read_one, "SELECT 1 FROM state_meta WHERE key=?",
+                                       (record_key(admission_id),)):
+                await self._release_if_complete(obligation, authority.db, record_key(admission_id))
 
     def _inbound_record_target(self, record: dict):
         """``(event, adapter)``: the stored event, its routing identity restored from the record's
@@ -1550,17 +1600,11 @@ class GatewayStartupMixin:
             decision = await self.async_session_store.get_session_metadata(key, "room_silence_decision", {})
             history = await self.async_session_store.load_transcript(session_id)
             authority_ref = self._authority_ref_of_turn(history) if ledger_on else None
-            if authority_ref is not None:
-                # A session authority turn's reply to an owner message: owed whole under its admission, its
-                # attachments included, never only a text with its declarations stripped.
-                content = self._crash_left_reply(history, started, origin, silence_decision=decision,
-                                                 active_token=token, keep_media=True)
-                if content is None:
-                    continue  # no final reply to deliver: the turn resumes
-                if content:
-                    await self._owe_authority_crash_left_reply(key, authority_ref, content, origin, started, profile)
-                if await self.async_session_store.clear_turn_active(key, token) and content:
-                    ledgered += 1
+            if authority_ref is not None and await asyncio.to_thread(
+                    self._authority_reply_owned, authority_ref, key, origin):
+                # The store owes this session authority turn's reply (its owed row, written with the answer,
+                # or its stored components): _resume_authority_replies delivers it whole, never this marker.
+                await self.async_session_store.clear_turn_active(key, token)
                 continue
             text = self._crash_left_reply(history, started, origin, silence_decision=decision, active_token=token)
             if text is None or (text and not ledger_on):
@@ -1575,6 +1619,18 @@ class GatewayStartupMixin:
                 ledgered += 1
         return ledgered
 
+    def _authority_reply_owned(self, answer_ref: str, key: str, origin: Any) -> bool:
+        """Whether the store owes the reply of the session authority turn *answer_ref* names: an owed row
+        (gateway/authority_replies.py) in a session authority's store, or its components in the ledger."""
+        from gateway.authority_replies import record_key
+        from gateway.delivery_ledger import InboundObligation, obligation_components
+        from gateway.session_authorities import all_authorities
+        admission = answer_ref.split(":", 1)[1]
+        if any(authority.db._read_one("SELECT 1 FROM state_meta WHERE key=?", (record_key(admission),))
+               for authority in all_authorities(self)):
+            return True
+        return bool(obligation_components(InboundObligation.to(key, answer_ref, origin).obligation_id))
+
     @staticmethod
     def _authority_ref_of_turn(history: list) -> Optional[str]:
         """The admission a session authority's FIFO turn owes its reply under, as its user row names it
@@ -1585,26 +1641,6 @@ class GatewayStartupMixin:
         meta = (prompt or {}).get("display_metadata")
         ref = meta.get("authority_answer_ref") if isinstance(meta, dict) else None
         return ref if is_authority_answer_ref(ref) else None
-
-    async def _owe_authority_crash_left_reply(self, key: str, answer_ref: str, content: str, origin: Any,
-                                              started: float, transport_profile: Optional[str]) -> None:
-        """Owe the reply a crash-left session authority turn persisted (*content*, its declarations kept)
-        under its admission: unless a send of it already stored them, its components are read from the
-        stored reply by the owner-reply parse (``_stored_answer_parts``: each ``MEDIA:`` file an attachment)
-        and stored, naming the bot that received the message; then its text, if a component still owes it,
-        is ledgered for the boot sweep. Its attachments go out with the owed replies once that bot connects
-        (``_resume_authority_replies``). Raises when the ledger cannot be written."""
-        from gateway.delivery_ledger import (
-            AUTHORITY_REPLY, REPLY, REPLY_ANSWER, InboundObligation, authority_reply_target, obligation_components,
-            record_components)
-        answer_id = InboundObligation.to(key, answer_ref, origin).obligation_id
-        if not await asyncio.to_thread(obligation_components, answer_id):
-            parts = self._stored_answer_parts(content, origin, key)
-            target = authority_reply_target(answer_ref, key, origin, transport_profile=transport_profile)
-            await asyncio.to_thread(record_components, answer_id, [
-                {**part, REPLY: REPLY_ANSWER, AUTHORITY_REPLY: target} for part in parts.components()])
-            logger.info("Crash-left reply of %s on %s is owed whole under its admission", answer_ref, key)
-        await self._owe_stored_reply_text(answer_id, key, origin, since=started, adapter_profile=transport_profile)
 
     async def _owe_stored_reply_text(self, obligation_id: str, key: str, destination: Any, *, since: float,
                                      adapter_profile: Optional[str]) -> None:

@@ -75,6 +75,8 @@ def test_a_kill_after_the_turn_settled_before_its_reply_was_stored_still_uploads
         [(_chat, text, _meta)] = adapter.sent_calls  # its text, as a reply that may already be on screen
         assert text.endswith('request-owned terminal') and 'MEDIA:' not in text
         assert ledger.owed_authority_replies() == []
+        from gateway.authority_replies import records
+        assert records(authority2.db) == []  # the owed row written with the answer went once it was delivered
     asyncio.run(exercise())
 
 
@@ -114,6 +116,7 @@ async def test_an_owed_authority_reply_is_resumed_only_on_the_bot_that_received_
     async def attachments(obligation, restored, adapter):
         chosen.append(adapter.label)
     monkeypatch.setattr(runner, '_redeliver_owed_attachments', attachments)
+    runner._reply_incarnation = 'a-later-start'  # the claim the components were stored under is gone
     await runner._resume_authority_replies()
     assert chosen == (['PRIMARY'] if receiving_bot == 'online' else [])
     assert len(ledger.owed_authority_replies()) == 1  # still owed: the stub sent nothing

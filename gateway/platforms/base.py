@@ -1825,35 +1825,6 @@ def _component_outcome(component_done: Optional[Callable], ids: Any, result: Any
         component_done(tracked, bool(getattr(result, "success", False)))
 
 
-def claim_owed_reply(runner: Any, obligation_id: Optional[str]) -> Callable[[], None]:
-    """Hold the reply under *obligation_id* as being delivered by *runner*'s process right now, until the
-    returned release is called (idempotent): the live delivery claim a recovery pass of the same process
-    honours (gateway/run_startup.py, _resume_authority_replies), so a reconnect never sends again what an
-    in-flight send is still delivering. Counted, so overlapping senders of one reply each hold it."""
-    held = getattr(runner, "__dict__", None)
-    if held is None or not obligation_id:
-        return lambda: None
-    claims = held.setdefault("_owed_replies_in_flight", {})
-    claims[obligation_id] = claims.get(obligation_id, 0) + 1
-    released: list = []
-
-    def release() -> None:
-        if released:
-            return
-        released.append(True)
-        left = claims.get(obligation_id, 1) - 1
-        if left > 0:
-            claims[obligation_id] = left
-        else:
-            claims.pop(obligation_id, None)
-    return release
-
-
-def owed_reply_in_flight(runner: Any, obligation_id: str) -> bool:
-    """Whether a send of *runner*'s process is delivering the reply under *obligation_id* now."""
-    return bool((getattr(runner, "__dict__", None) or {}).get("_owed_replies_in_flight", {}).get(obligation_id))
-
-
 class _OwedReply:
     """A reply whose components are stored (``BasePlatformAdapter.owe_explicit_reply``) and whose text
     reaches the chat by other means: a stream, an edit, or the queued lane's ledgered send. ``withheld``:
@@ -1865,21 +1836,12 @@ class _OwedReply:
         self.adapter, self.source, self.session_key = adapter, source, session_key
         self.obligation_id, self.held, self.extracted = obligation_id, held, extracted
         self.withheld = withheld
-        # Held from the store to the end of ``finish`` (or ``release``): the text reaches the chat by other
-        # means in between, and a recovery pass of this process must not owe it again meanwhile.
-        self.release = claim_owed_reply(getattr(adapter, "gateway_runner", None), None if withheld else obligation_id)
 
     async def finish(self, *, text_delivered: bool, metadata: Optional[Dict[str, Any]] = None) -> bool:
         """The text reached the chat (``text_delivered``): it is recorded delivered (a ledgered send's
         row is left as it is), then the attachments still owed are sent. A text that did not reach the
         chat, or a withheld reply, sends nothing more: the reply stays owed. True when every component
         was delivered."""
-        try:
-            return await self._finish(text_delivered, metadata)
-        finally:
-            self.release()
-
-    async def _finish(self, text_delivered: bool, metadata: Optional[Dict[str, Any]] = None) -> bool:
         if not text_delivered or self.withheld:
             return False
         if self.obligation_id and self.extracted.text_content:
@@ -4744,10 +4706,14 @@ class BasePlatformAdapter(ABC):
         if is_authority_answer_ref(answer_ref):
             # No inbound record names this reply: the ledger lists it for later starts (owed_authority_replies),
             # with the bot that received the message (``transport_profile``), the one a later send must use.
+            from gateway.authority_replies import reply_owner
             from gateway.delivery_ledger import authority_reply_target
             from gateway.session_identity import transport_profile_of
+            # Claimed by this runtime incarnation in the transaction that stores the components: a recovery
+            # pass skips the reply while that incarnation lives (gateway/authority_replies.py).
             flags[AUTHORITY_REPLY] = authority_reply_target(
-                answer_ref, session_key, source, transport_profile=transport_profile_of(source))
+                answer_ref, session_key, source, transport_profile=transport_profile_of(source),
+                owner=reply_owner(self.gateway_runner))
         try:
             if not await asyncio.to_thread(ledger_enabled):
                 return None, []
@@ -4886,7 +4852,6 @@ class BasePlatformAdapter(ABC):
         results: list = []
         text_done = any(c.get("id") == "text" and c.get("state") == "delivered" for c in held)
         event._inbound_ledger_ref = answer_ref  # the text's ledger row is this obligation's
-        release = claim_owed_reply(self.gateway_runner, owed_id)
         try:
             if extracted.text_content and not text_done:
                 await self._send_final_text(event, session_key, extracted.text_content, metadata, ttl > 0, ttl,
@@ -4895,10 +4860,23 @@ class BasePlatformAdapter(ABC):
                 event, extracted, metadata, obligation_id=owed_id, held=held, session_key=session_key,
                 record_delivery=results.append, anything_sent=bool(results) or text_done)
         finally:
-            release()
             event._inbound_ledger_ref = None
+        await self._settle_authority_reply(event, session_key)
         return any(getattr(result, "success", False) for result in results if result is not None) or (
             not results and text_done)
+
+    async def _settle_authority_reply(self, event: MessageEvent, session_key: str) -> None:
+        """The reply of a session authority turn (``_authority_admission_id``) was sent: its owed row
+        (gateway/authority_replies.py) goes once the reply reads back complete; otherwise it stays, claimed
+        by this incarnation, for the next start to adopt."""
+        admission_id = getattr(event, "_authority_admission_id", None)
+        release = getattr(self.gateway_runner, "_release_authority_reply", None)
+        if admission_id and callable(release):
+            try:
+                await release(admission_id, session_key, event.source)
+            except Exception:
+                logger.warning("[%s] Settling the owed row of admission %s failed; the next start reads it",
+                               self.name, admission_id, exc_info=True)
 
     async def redeliver_owed_attachments(self, source: Any, obligation_id: str, held: list, *,
                                          session_key: str = "", metadata: Optional[Dict[str, Any]] = None) -> None:
@@ -5467,7 +5445,6 @@ class BasePlatformAdapter(ABC):
         # Set only by the attachment delivery of such a reply; nothing else reads it.
         _attachments_ok = False
         _withheld = False  # the reply's components could not be stored, so none of it was sent
-        _release_reply = lambda: None  # noqa: E731 - the live delivery claim of the stored reply, once held
         from gateway.delivery_ledger import ReplyNotStored
         try:
             # An owner message was stored on arrival and keeps its record while it waits in the queue,
@@ -5514,8 +5491,6 @@ class BasePlatformAdapter(ABC):
                     # Not a normal result: nothing of the reply is sent (no text, voice or attachment), and
                     # its record and marker stay; the next start owes it from its transcript.
                     _owed_id, _held, _withheld = None, [], True
-                # Until its sends end, a recovery pass of this process leaves the stored reply to them.
-                _release_reply = claim_owed_reply(self.gateway_runner, _owed_id)
                 _text_done = any(c.get("id") == "text" and c.get("state") == "delivered" for c in _held)
                 # Final content gets notify=True; typing metadata stays unmarked (thread-strict).
                 _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
@@ -5564,6 +5539,8 @@ class BasePlatformAdapter(ABC):
                         event, extracted, _final_thread_metadata,
                         anything_sent=delivery_attempted or _tts_caption_delivered,
                         record_delivery=_record_delivery)
+            # A session authority turn's reply: its owed row goes once the reply reads back complete.
+            await self._settle_authority_reply(event, session_key)
             # An owner message's records and marker go only once its reply is proven delivered: every
             # component it requires reads back delivered (_release_turn_marker, through the runner's
             # boundary). Another turn's marker goes once a send succeeded or nothing was sent; a reply
@@ -5609,7 +5586,6 @@ class BasePlatformAdapter(ABC):
             if isinstance(e, (SystemExit, KeyboardInterrupt)) and not isinstance(e, _outage):  # rest contained
                 raise
         finally:
-            _release_reply()
             self._settle_unclaimed_inbound(event, ended=handler_returned)
             # Still handed over here, the reply was not proven delivered: the delivery raised or was
             # cancelled after the handler returned, or the handler raised or was cancelled after its turn

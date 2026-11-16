@@ -69,8 +69,12 @@ def prepare_result(row, response, outcome, result=None):
     return outcome, _redacted(compact_result(result, user_message=row['payload'].get('text')))
 
 
-def finish_result(db, *, epoch, row, response, outcome, result=None, prepared=None, transfers=None):
+def finish_result(db, *, epoch, row, response, outcome, result=None, prepared=None, transfers=None,
+                  reply_record=None):
     """Delivery failure cannot rewrite an already committed execution outcome.
+
+    `reply_record` (``(key, value)``, gateway/authority_replies.py) is the reply the answer owes an
+    owner message, claimed by its owner: written in the same transaction as the terminal answer.
 
     `result` is the exact structured result captured in-process; the managed
     worker path commits its own before this runs and is read back here.
@@ -101,8 +105,14 @@ def finish_result(db, *, epoch, row, response, outcome, result=None, prepared=No
     notice, display_metadata = owner_stop_notice(result, outcome, row), None
     if notice is None and (refusal := gateway_refusal_boundary(result, outcome)) is not None:
         notice, display_metadata = refusal
-    write = None if notice is None else (lambda conn, _current: close_discarded_turn(
+    closer = None if notice is None else (lambda conn, _current: close_discarded_turn(
         db, conn, row, notice, replace_after=row.get('transcript_mark'), display_metadata=display_metadata))
+
+    def owe(conn, current):
+        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
+                     'ON CONFLICT(key) DO UPDATE SET value=excluded.value', reply_record)
+    write = closer if reply_record is None else owe if closer is None else (
+        lambda conn, current: (closer(conn, current), owe(conn, current)))
     settled = settle_session_input(db, epoch=epoch, admission_id=row['admission_id'],
         generation=row['generation'], outcome=outcome, result=stored, _transfers=transfers,
         _terminal_write=write)

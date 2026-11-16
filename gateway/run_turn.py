@@ -181,7 +181,7 @@ def _inbound_row_metadata(event: Any) -> dict:
         recovery_id, absorbed = getattr(event, "_inbound_record_id", None), getattr(event, "_inbound_carried", ())
     if not (isinstance(recovery_id, str) and recovery_id):
         # A session authority's FIFO turn names the admission its reply is owed under instead: a later start
-        # owes a reply it left from this row (gateway/run_startup.py, _owe_authority_crash_left_reply).
+        # skips this row's turn marker: the store owes its reply (gateway/authority_replies.py).
         from gateway.delivery_ledger import is_authority_answer_ref
         ref = getattr(event, "_inbound_answer_ref", None)
         return {"authority_answer_ref": ref} if is_authority_answer_ref(ref) else {}
@@ -1910,8 +1910,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     )
                 except Exception as e:
                     logger.warning("Failed to send first response before queued message: %s", e)
-                    if _owed is not None:
-                        _owed.release()  # its finish never comes: the reply stays owed to a later start
                 else:
                     # One source of truth for "this turn's final already reached the chat": the normal
                     # completion path (`_hmwa_deliver_turn_response`) consults ``already_sent`` on the
