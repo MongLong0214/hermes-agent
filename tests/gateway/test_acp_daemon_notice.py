@@ -92,7 +92,8 @@ def ceo(gw, monkeypatch):
 
     async def run_bound_existing_turn(binding, event, bound_entry, *, reply_sink, expected_actor,
                                       expected_session_db, expected_db_path, expected_db_identity,
-                                      expected_run_generation, held_lease, peer, observation):
+                                      expected_run_generation, held_lease, peer, observation, relay=None):
+        assert relay is None  # these events are peer messages, never an owner relay
         turns.append(SimpleNamespace(event=event, peer=peer))
         observation.actor_started = True
         text = expected_actor.run(event.text)

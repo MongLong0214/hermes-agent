@@ -931,7 +931,15 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
     ``pattern_keys`` are what :func:`_persist_choice` stores on session/always; a smart-DENY
     owner override reduces every surface to once/deny and persists nothing. ``pending_body`` is a thunk, built only once a human is
     actually asked, so a smart APPROVE never pays for redacting a large script.
+
+    In an owner turn run from a relayed owner instruction (``approval_context.is_relayed_owner_turn``)
+    nobody is asked: the action is refused outright, a definitive result the turn reports in its thread,
+    never a pending prompt for the owner. Every check before this one (hardline floor, bypass, allowlists,
+    pattern detection) is unchanged.
     """
+    if approval_context.is_relayed_owner_turn():
+        return _blocked("BLOCKED: this action " + approval_context.RELAYED_OWNER_REFUSAL,
+                        pattern_key=pattern_key, description=description)
     from agent.redact import redact_approval_display
 
     smart_denied = False

@@ -109,8 +109,9 @@ def gateway_under_test(tmp_path, monkeypatch):
 
     async def run_bound_existing_turn(binding, event, bound_entry, *, reply_sink, expected_actor,
                                       expected_session_db, expected_db_path, expected_db_identity,
-                                      expected_run_generation, held_lease, peer, observation):
+                                      expected_run_generation, held_lease, peer, observation, relay=None):
         assert bound_entry is entry and expected_actor is actor and expected_session_db is db
+        assert relay is None  # these events are peer messages, never an owner relay
         turns.append(event.event_id)
         observation.actor_started = True
         text = expected_actor.run(event.text)

@@ -292,19 +292,29 @@ class _BoundTurn:
                 or db.get_meta(peer["receipt"]) is None):
             raise ValueError("canonical_binding_stale")
 
-    async def run(self, peer: Any, observation: Any) -> Any:
-        """Run the cached actor as this event's peer with every outward callback quarantined."""
+    async def run(self, peer: Any, observation: Any, relay: Any = None) -> Any:
+        """Run the cached actor as this event's peer with every outward callback quarantined; with
+        ``relay`` (``(VerifiedRelay, metadata, rendering, revalidate)``, gateway/owner_relay.py) as the
+        owner's turn the relay proved instead."""
         from agent.canonical_peer import render_peer_turn, validate_peer_metadata
         from gateway.canonical_surface import CanonicalBindingProof, _runs_tools_outside_hermes
 
         agent = self.cached_agent()
-        peer = validate_peer_metadata(peer)
         binding, event = self.binding, self.event
-        if (peer["binding"], peer["author_id"], peer["channel_id"], peer["event_id"]) != (
-                getattr(binding, "name", None), getattr(event, "author_id", None),
-                getattr(event, "channel_id", None), getattr(event, "event_id", None)):
-            raise ValueError("canonical_peer_provenance_invalid")
-        peer_prompt = render_peer_turn(peer, event.text)
+        if relay is not None:
+            relay_meta, peer_prompt = relay[1], relay[2]
+            if (relay_meta.get("binding"), relay_meta.get("relayed_by"), relay_meta.get("channel_id"),
+                    relay_meta.get("event_id")) != (
+                    getattr(binding, "name", None), getattr(event, "author_id", None),
+                    getattr(event, "channel_id", None), getattr(event, "event_id", None)):
+                raise ValueError("canonical_peer_provenance_invalid")
+        else:
+            peer = validate_peer_metadata(peer)
+            if (peer["binding"], peer["author_id"], peer["channel_id"], peer["event_id"]) != (
+                    getattr(binding, "name", None), getattr(event, "author_id", None),
+                    getattr(event, "channel_id", None), getattr(event, "event_id", None)):
+                raise ValueError("canonical_peer_provenance_invalid")
+            peer_prompt = render_peer_turn(peer, event.text)
         admitted = CanonicalBindingProof(
             entry=self.entry, session_key=binding.session_key, session_id=self.session_id,
             db_path=self.expected_db_path, db_identity=self.expected_db_identity)
@@ -318,20 +328,21 @@ class _BoundTurn:
         for name in outward_callbacks:
             setattr(agent, name, None)
         try:
-            return await self._run_quarantined(agent, peer, peer_prompt, admitted, observation)
+            return await self._run_quarantined(agent, peer, peer_prompt, admitted, observation, relay)
         finally:
             for name, value in outward_callbacks.items():
                 setattr(agent, name, value)
 
     async def _run_quarantined(self, agent: Any, peer: dict, peer_prompt: str, admitted: Any,
-                               observation: Any) -> Any:
+                               observation: Any, relay: Any = None) -> Any:
         from gateway.run import _build_gateway_agent_history
 
         history = await self.runner.async_session_store.load_transcript(self.session_id)
         agent_history, _ = _build_gateway_agent_history(history)
         self.require_current_head()
         self.runner._init_cached_agent_for_turn(agent, 0)
-        work = functools.partial(self._peer_turn, agent, agent_history, peer, peer_prompt, admitted, observation)
+        work = functools.partial(self._peer_turn, agent, agent_history, peer, peer_prompt, admitted, observation,
+                                 relay)
         result = await run_owned_turn(
             self.runner, agent, work,
             session_key=self.binding.session_key, task_id=self.session_id,
@@ -342,38 +353,57 @@ class _BoundTurn:
             observation.returned = result
         self.require_current_head()
         self.require_expected_actor()
-        return self._select(agent, result, peer, peer_prompt, observation)
+        return self._select(agent, result, peer, peer_prompt, observation, relay)
 
     def _peer_turn(self, agent: Any, agent_history: list, peer: dict, peer_prompt: str, admitted: Any,
-                   observation: Any) -> Any:
+                   observation: Any, relay: Any = None) -> Any:
         """The turn itself, on the worker thread that runs it.
 
         Set on that thread: the agent attribute reaches the tool dispatchers and the Codex runtime
         guard, the context variable the approval gates. Both are restored only once the turn has
-        actually returned."""
+        actually returned. A proven owner relay runs as the owner's turn: no peer principal, no grant."""
         from agent.canonical_peer_tools import PeerToolGrant, bind_grant, reset_grant
+        from gateway.owner_relay import DISPLAY_KIND as RELAY_KIND
+        from gateway.owner_relay import METADATA_KEY as RELAY_KEY
         from gateway.session_context import clear_session_vars, scoped_current_session_id, set_session_vars
-        from tools.approval_context import reset_turn_principal, set_turn_principal
+        from tools.approval_context import (
+            reset_relayed_owner_effects, reset_relayed_owner_turn, reset_turn_principal, set_relayed_owner_effects,
+            set_relayed_owner_turn, set_turn_principal)
 
         origin = self.origin
-        principal_token = set_turn_principal("peer")
+        owner_turn = relay is not None
+        if owner_turn:
+            # At the point of use, in the step that starts the owner turn on this worker thread: still
+            # the canonical CTO of the relay's session, or nothing runs.
+            relay[3]()
+        # Only exactly "owner" reads as the owner here (tools.approval_context): anything else is a peer.
+        principal_token = set_turn_principal("owner" if owner_turn else "peer")
+        # A relayed owner turn has nobody to ask: an action needing approval is refused outright.
+        relayed_token = set_relayed_owner_turn(owner_turn)
+        # The owner tools it dispatches are its receipt's side effects; none recorded is never proof of
+        # none (CanonicalTurnObservation.effects_proven).
+        if owner_turn and observation is not None:
+            observation.effects_proven = False
+        effects_token = set_relayed_owner_effects(
+            observation.attempted if owner_turn and observation is not None else None)
         # The only grant a peer tool batch can run under: this verified binding, this actor, while the
         # fence still holds (agent.canonical_peer_tools). Its sends land in the caller's observation: a
         # failed turn records that scope.
-        grant_token = bind_grant(PeerToolGrant(
+        grant_token = None if owner_turn else bind_grant(PeerToolGrant(
             self.binding.name, agent, functools.partial(self.require_peer_fence, agent, peer, admitted),
             attempted=observation.attempted if observation is not None else []))
         prior_principal = getattr(agent, "_turn_principal", None)
         prior_skip_review = getattr(agent, "skip_background_review", False)
-        agent._turn_principal = "peer"
+        agent._turn_principal = None if owner_turn else "peer"
         agent.skip_background_review = True
         # MCP call provenance names this turn's real session the way an owner turn's does (route, key,
-        # session id). No user identity is bound, since the peer is not the owner; the live cron value
-        # is carried over as bound (delegation depth has its own context), never reset to fall back on
-        # the process environment.
+        # session id). No user identity is bound for a peer, since the peer is not the owner (an owner
+        # relay binds the binding's owner identity); the live cron value is carried over as bound
+        # (delegation depth has its own context), never reset to fall back on the process environment.
         session_tokens = set_session_vars(
             platform=str(getattr(getattr(origin, "platform", None), "value", "") or ""),
             chat_id=str(getattr(origin, "chat_id", "") or ""),
+            user_id=str(getattr(origin, "user_id", "") or "") if owner_turn else "",
             session_key=self.entry.session_key,
             parent_chat_id=str(getattr(origin, "parent_chat_id", "") or ""),
             cron_session=_current_cron_session())
@@ -381,6 +411,13 @@ class _BoundTurn:
             if observation is not None:
                 observation.actor_started = True
             with scoped_current_session_id(self.session_id):
+                if owner_turn:
+                    return agent.run_conversation(
+                        peer_prompt, conversation_history=agent_history, task_id=self.session_id,
+                        persist_user_message=peer_prompt,
+                        persist_user_display_kind=RELAY_KIND,
+                        persist_user_display_metadata={RELAY_KEY: relay[1]},
+                    )
                 return agent.run_conversation(
                     peer_prompt, conversation_history=agent_history, task_id=self.session_id,
                     persist_user_message=self.event.text,
@@ -399,10 +436,14 @@ class _BoundTurn:
             clear_session_vars(session_tokens)
             agent._turn_principal = prior_principal
             agent.skip_background_review = prior_skip_review
-            reset_grant(grant_token)
+            if grant_token is not None:
+                reset_grant(grant_token)
+            reset_relayed_owner_effects(effects_token)
+            reset_relayed_owner_turn(relayed_token)
             reset_turn_principal(principal_token)
 
-    def _select(self, agent: Any, result: Any, peer: dict, peer_prompt: str, observation: Any) -> Any:
+    def _select(self, agent: Any, result: Any, peer: dict, peer_prompt: str, observation: Any,
+                relay: Any = None) -> Any:
         """The completed turn's answer, proven this event's; anything else is the turn's refusal."""
         boundary = getattr(agent, "_persist_user_message_idx", None)
         if isinstance(boundary, bool) or not isinstance(boundary, int):
@@ -418,10 +459,17 @@ class _BoundTurn:
             # The refusal stands. Only a final answer proven to be this event's, this claim's and this
             # turn's is handed to the receipt coordinator, to be kept, not delivered.
             if observation is not None:
-                observation.bound_answer = _bound_refused_answer(
+                observation.bound_answer = None if relay is not None else _bound_refused_answer(
                     result, peer=peer, body=self.event.text, rendered=peer_prompt,
                     history_boundary=boundary, expected_session_id=self.session_id)
             raise
+        if relay is not None:
+            from gateway.owner_relay import opening_row_is_this_relay
+
+            # The owner turn's own opening row, and no peer or other relay row after it.
+            if not opening_row_is_this_relay(result.get("messages"), boundary, relay[1], peer_prompt):
+                raise ValueError("canonical_turn_refused")
+            return selected
         # A completed turn belongs to this event only when it opened with this claim's own row and
         # carries no other peer row. Internal recovery/continuation rows do not change that provenance;
         # the same helper decides the refused-answer keep.
@@ -527,7 +575,7 @@ class GatewayCanonicalTurnMixin:
         expected_actor: Any = None, expected_session_db: Any = None,
         expected_db_path: Any = None, expected_db_identity: Any = None,
         expected_run_generation: int | None = None,
-        held_lease: Any = None, peer: Any = None, observation: Any = None,
+        held_lease: Any = None, peer: Any = None, relay: Any = None, observation: Any = None,
     ) -> Any:
         """Run one exact cached actor without creating, routing, or delivering anything.
 
@@ -535,7 +583,14 @@ class GatewayCanonicalTurnMixin:
         coordinator minted for this event. The model gets only its rendering, the body is stored
         clean beside that metadata, and the turn's principal denies approvals, the background review
         and every tool but the configured CEO tools its grant allows (agent.canonical_peer_tools),
-        whatever the owner's own settings are."""
+        whatever the owner's own settings are.
+
+        With ``relay`` (``(VerifiedRelay, metadata, rendering, revalidate)``, gateway/owner_relay.py: an
+        owner instruction a canonical CTO relayed, proven against its transcript) the same turn runs as
+        the *owner's* instead, on the same session and actor: the model gets the relay's rendering, the
+        row stores it with the relay's provenance (``display_kind`` ``owner_relay``), and the turn runs
+        under the owner's own tools and settings, not a peer grant, with nobody to ask for an approval.
+        Its answer still goes only to the request."""
         from gateway.canonical_surface import require_request_local_reply_sink
 
         require_request_local_reply_sink(reply_sink)
@@ -556,7 +611,7 @@ class GatewayCanonicalTurnMixin:
                 expected_db_path=expected_db_path, expected_db_identity=expected_db_identity,
                 expected_run_generation=expected_run_generation,
             )
-            return await turn.run(peer, observation)
+            return await turn.run(peer, observation, relay)
         finally:
             if held_lease is None:
                 self._turn_leases.release(lease)

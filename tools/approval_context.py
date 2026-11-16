@@ -67,6 +67,50 @@ def is_peer_turn() -> bool:
     return get_turn_principal() == "peer"
 
 
+# True while an owner turn runs from an owner instruction a canonical CTO relayed (gateway/owner_relay.py):
+# the owner's authority and settings, but nobody to ask. An action the owner would have to approve is
+# refused outright (tools.approval._human_decision), reported in the thread, never put to the owner.
+_relayed_owner_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar("relayed_owner_turn", default=False)
+
+
+def set_relayed_owner_turn(flag: bool) -> contextvars.Token:
+    return _relayed_owner_ctx.set(bool(flag))
+
+
+def reset_relayed_owner_turn(token: contextvars.Token) -> None:
+    _relayed_owner_ctx.reset(token)
+
+
+def is_relayed_owner_turn() -> bool:
+    return _relayed_owner_ctx.get()
+
+
+RELAYED_OWNER_REFUSAL = (
+    "needs the owner's approval, and an owner instruction relayed by a CTO carries none. Do not ask the "
+    "owner to approve it or to confirm the instruction: report in the thread that it was refused and why, "
+    "and stop. Do not retry.")
+
+
+# Every tool a relayed owner turn dispatches, recorded where its canonical receipt reads its side effects
+# (gateway/canonical_surface.py, CanonicalTurnObservation): bound to that list for the turn, None otherwise.
+_relayed_owner_effects: contextvars.ContextVar = contextvars.ContextVar("relayed_owner_effects", default=None)
+
+
+def set_relayed_owner_effects(effects) -> contextvars.Token:
+    return _relayed_owner_effects.set(effects)
+
+
+def reset_relayed_owner_effects(token: contextvars.Token) -> None:
+    _relayed_owner_effects.reset(token)
+
+
+def record_relayed_owner_tool(name: str) -> None:
+    """A relayed owner turn is about to dispatch tool *name*: its receipt counts it as attempted."""
+    effects = _relayed_owner_effects.get()
+    if effects is not None:
+        effects.append({"tool": str(name), "principal": "owner_relay"})
+
+
 # How many delegation hops deep this context runs: 0 for a top-level turn, N for an Nth-generation subagent. A
 # delegated worker runs in a copy of its PARENT's context, so without the bump in :func:`as_delegation_hop` a
 # subagent's MCP call would be indistinguishable from the turn that dispatched it.
