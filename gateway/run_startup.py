@@ -822,7 +822,7 @@ class GatewayStartupMixin:
         validated-snapshot sender, each tried a bounded number of starts, then parked."""
         from gateway.delivery_ledger import InboundObligation, owed_authority_replies
         from gateway.platforms.base import claim_owed_reply, owed_reply_in_flight
-        from gateway.session_identity import restore_identity
+        from gateway.session_identity import restore_identity, transport_profile_of
         try:
             owed = await asyncio.to_thread(owed_authority_replies)
         except Exception:
@@ -860,6 +860,11 @@ class GatewayStartupMixin:
         if not due:
             return
         try:
+            for obligation, source, _adapter, _release in due:
+                with _log_suppressed(logging.WARNING, "Owing a stored reply's text failed: %s", exc_info=True):
+                    await self._owe_stored_reply_text(
+                        obligation.obligation_id, obligation.session_key, source, since=0.0,
+                        adapter_profile=transport_profile_of(source))
             with _log_suppressed(logging.WARNING, "Redelivering owed replies failed: %s"):
                 await self._redeliver_pending_obligations()
             for obligation, source, adapter, _release in due:
@@ -1543,8 +1548,21 @@ class GatewayStartupMixin:
             if held and token in held:
                 continue  # an admitted /acp turn, or unreadable: never ledgered from its transcript
             decision = await self.async_session_store.get_session_metadata(key, "room_silence_decision", {})
-            text = self._crash_left_reply(await self.async_session_store.load_transcript(session_id),
-                                          started, origin, silence_decision=decision, active_token=token)
+            history = await self.async_session_store.load_transcript(session_id)
+            authority_ref = self._authority_ref_of_turn(history) if ledger_on else None
+            if authority_ref is not None:
+                # A session authority turn's reply to an owner message: owed whole under its admission, its
+                # attachments included, never only a text with its declarations stripped.
+                content = self._crash_left_reply(history, started, origin, silence_decision=decision,
+                                                 active_token=token, keep_media=True)
+                if content is None:
+                    continue  # no final reply to deliver: the turn resumes
+                if content:
+                    await self._owe_authority_crash_left_reply(key, authority_ref, content, origin, started, profile)
+                if await self.async_session_store.clear_turn_active(key, token) and content:
+                    ledgered += 1
+                continue
+            text = self._crash_left_reply(history, started, origin, silence_decision=decision, active_token=token)
             if text is None or (text and not ledger_on):
                 continue  # no final reply to deliver: the turn resumes
             if text:
@@ -1556,6 +1574,51 @@ class GatewayStartupMixin:
             if await self.async_session_store.clear_turn_active(key, token) and text:
                 ledgered += 1
         return ledgered
+
+    @staticmethod
+    def _authority_ref_of_turn(history: list) -> Optional[str]:
+        """The admission a session authority's FIFO turn owes its reply under, as its user row names it
+        (``authority_answer_ref``, gateway/run_turn.py, _inbound_row_metadata), for the turn that row opened
+        (the transcript's last user row); None for any other turn."""
+        from gateway.delivery_ledger import is_authority_answer_ref
+        prompt = next((row for row in reversed(history) if row.get("role") == "user"), None)
+        meta = (prompt or {}).get("display_metadata")
+        ref = meta.get("authority_answer_ref") if isinstance(meta, dict) else None
+        return ref if is_authority_answer_ref(ref) else None
+
+    async def _owe_authority_crash_left_reply(self, key: str, answer_ref: str, content: str, origin: Any,
+                                              started: float, transport_profile: Optional[str]) -> None:
+        """Owe the reply a crash-left session authority turn persisted (*content*, its declarations kept)
+        under its admission: unless a send of it already stored them, its components are read from the
+        stored reply by the owner-reply parse (``_stored_answer_parts``: each ``MEDIA:`` file an attachment)
+        and stored, naming the bot that received the message; then its text, if a component still owes it,
+        is ledgered for the boot sweep. Its attachments go out with the owed replies once that bot connects
+        (``_resume_authority_replies``). Raises when the ledger cannot be written."""
+        from gateway.delivery_ledger import (
+            AUTHORITY_REPLY, REPLY, REPLY_ANSWER, InboundObligation, authority_reply_target, obligation_components,
+            record_components)
+        answer_id = InboundObligation.to(key, answer_ref, origin).obligation_id
+        if not await asyncio.to_thread(obligation_components, answer_id):
+            parts = self._stored_answer_parts(content, origin, key)
+            target = authority_reply_target(answer_ref, key, origin, transport_profile=transport_profile)
+            await asyncio.to_thread(record_components, answer_id, [
+                {**part, REPLY: REPLY_ANSWER, AUTHORITY_REPLY: target} for part in parts.components()])
+            logger.info("Crash-left reply of %s on %s is owed whole under its admission", answer_ref, key)
+        await self._owe_stored_reply_text(answer_id, key, origin, since=started, adapter_profile=transport_profile)
+
+    async def _owe_stored_reply_text(self, obligation_id: str, key: str, destination: Any, *, since: float,
+                                     adapter_profile: Optional[str]) -> None:
+        """A stored reply whose text component is not delivered and has no ledger row (its send never wrote
+        one before the process died): ledger that text, as a reply that may already be on screen, for the
+        sweep to send. A row that exists is left as it is."""
+        from gateway.delivery_ledger import obligation_components, record_crash_left_reply
+        for part in await asyncio.to_thread(obligation_components, obligation_id):
+            if part.get("kind") == "text" and part.get("state") != "delivered" and part.get("text"):
+                await asyncio.to_thread(
+                    record_crash_left_reply, obligation_id=obligation_id, session_key=key,
+                    platform=str(getattr(destination.platform, "value", destination.platform)),
+                    chat_id=destination.chat_id, thread_id=getattr(destination, "thread_id", None),
+                    content=part["text"], since=since, adapter_profile=adapter_profile, same_reply_dedupe=False)
 
     def _crash_left_reply(
         self, history: list, started: float, origin, *, silence_decision=None, active_token=None,

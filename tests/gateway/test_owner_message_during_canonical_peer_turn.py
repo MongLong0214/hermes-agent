@@ -1224,9 +1224,10 @@ def _persisting_agents(monkeypatch, fragment=None):
             user = {"role": "user", "content": text, "platform_message_id": kw.get("persist_user_platform_id")}
             metadata = kw.get("persist_user_display_metadata") or {}
             recovery_id = metadata.get("inbound_recovery_id")
-            if recovery_id:  # the agent writes the turn's display metadata on its user row
+            if recovery_id or metadata.get("authority_answer_ref"):  # the agent writes the turn's display metadata
                 user["display_metadata"] = {key: metadata[key] for key in (
-                    "inbound_recovery_id", "inbound_absorbed_ids", "inbound_run") if key in metadata}
+                    "inbound_recovery_id", "inbound_absorbed_ids", "inbound_run", "authority_answer_ref")
+                    if key in metadata}
             answer = {"role": "assistant", "content": result["final_response"], "finish_reason": "stop"}
             if fragment is not None and recovery_id:  # an owner turn cut off with only a partial reply
                 answer = {"role": "assistant", "content": fragment, "finish_reason": "length"}

@@ -340,6 +340,16 @@ def is_authority_answer_ref(answer_ref: Any) -> bool:
 AUTHORITY_REPLY = "authority_reply"
 
 
+def authority_reply_target(answer_ref: str, session_key: str, source: Any, *,
+                           transport_profile: Optional[str]) -> Dict[str, Any]:
+    """The ``AUTHORITY_REPLY`` payload of a reply owed under an admission: the reply, its destination, and
+    the bot that received the message (*transport_profile*), the one every later send of it must use."""
+    return {"answer_ref": answer_ref, "session_key": session_key,
+            "platform": str(getattr(source.platform, "value", source.platform)), "chat_id": source.chat_id,
+            "thread_id": getattr(source, "thread_id", None), "profile": getattr(source, "profile", None),
+            "transport_profile": transport_profile}
+
+
 def owed_authority_replies() -> List[Dict[str, Any]]:
     """Every reply owed under an admission (``AUTHORITY_REPLY``) that still has a component not delivered:
     ``{obligation_id, answer_ref, session_key, platform, chat_id, thread_id, profile}``, oldest first.
