@@ -826,7 +826,8 @@ class GatewayStartupMixin:
         its reply reads back complete."""
         from gateway import authority_replies
         from gateway.delivery_ledger import (
-            InboundObligation, adopt_authority_components, owed_authority_replies, record_components)
+            InboundObligation, authority_component_owners, owed_authority_replies,
+            record_components)
         from gateway.session_authorities import all_authorities
         from gateway.session_identity import transport_profile_of
         mine = authority_replies.reply_owner(self)
@@ -847,13 +848,19 @@ class GatewayStartupMixin:
                     governed.add(obligation.obligation_id)
                 if (adapter is None or authority_replies.owner_alive(target.get("owner"), self)):
                     continue  # its bot is offline (the reconnect re-calls this), or a live send owns it
+                # One ownership rule for the row and its stored components: a component claimed by a live
+                # incarnation (a live send, or this incarnation's own recovery already sending it) is never
+                # taken; a dead claim is taken by compare-and-set on that exact claim.
+                held_by = await asyncio.to_thread(authority_component_owners, obligation.obligation_id)
+                if any(authority_replies.owner_alive(owner, self) for owner in held_by):
+                    continue
                 adopted = await asyncio.to_thread(authority_replies.adopt, authority.db, key, raw, decoded, mine)
                 if adopted is None:
                     continue
-                # Its components, as the answer was committed with, unless a send already stored them; then
-                # every stored component is this incarnation's.
+                if not await self._take_components(obligation.obligation_id, held_by, mine):
+                    continue
+                # Its components, as the answer was committed with, unless a send already stored them.
                 await asyncio.to_thread(record_components, obligation.obligation_id, adopted["components"])
-                await asyncio.to_thread(adopt_authority_components, obligation.obligation_id, mine)
                 due.append((obligation, source, adapter, (authority.db, key)))
         try:
             owed = await asyncio.to_thread(owed_authority_replies)
@@ -866,8 +873,10 @@ class GatewayStartupMixin:
             source, adapter = self._authority_reply_destination(item, platform)
             if adapter is None:
                 continue
-            if not await asyncio.to_thread(adopt_authority_components, item["obligation_id"], mine,
-                                           expected=item.get("owner")):
+            held_by = await asyncio.to_thread(authority_component_owners, item["obligation_id"])
+            if any(authority_replies.owner_alive(owner, self) for owner in held_by):
+                continue
+            if not await self._take_components(item["obligation_id"], held_by, mine):
                 continue  # another incarnation took it first
             due.append((InboundObligation.to(item["session_key"], item["answer_ref"], source), source, adapter, None))
         if not due:
@@ -889,6 +898,14 @@ class GatewayStartupMixin:
             if row is not None:
                 with _log_suppressed(logging.WARNING, "Settling an owed reply row failed: %s", exc_info=True):
                     await self._release_if_complete(obligation, *row)
+
+    async def _take_components(self, obligation_id: str, held_by: set, mine: str) -> bool:
+        """Compare-and-set every dead claim *held_by* the stored components of *obligation_id* to *mine*;
+        True when none is left claimed by anyone else (none stored counts)."""
+        from gateway.delivery_ledger import adopt_authority_components, authority_component_owners
+        for owner in held_by - {mine}:
+            await asyncio.to_thread(adopt_authority_components, obligation_id, mine, expected=owner)
+        return await asyncio.to_thread(authority_component_owners, obligation_id) <= {mine}
 
     def _authority_reply_destination(self, target: dict, platform=None) -> tuple:
         """``(source, adapter)`` of an owed reply: its chat, with the identity of the bot that received the
@@ -913,7 +930,10 @@ class GatewayStartupMixin:
         from gateway.delivery_ledger import COMPLETE, inbound_completion
         state, _reply = await asyncio.to_thread(inbound_completion, obligation)
         if state == COMPLETE:
+            from gateway.delivery_ledger import release_authority_hold
             await asyncio.to_thread(authority_replies.release, db, key)
+            # Only once the row is gone may the reply's completion evidence age out.
+            await asyncio.to_thread(release_authority_hold, obligation.obligation_id)
 
     async def _release_authority_reply(self, admission_id: str, session_key: str, source: Any) -> None:
         """The live send of admission *admission_id*'s reply ended: its owed row goes from whichever session

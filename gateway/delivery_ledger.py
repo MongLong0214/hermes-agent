@@ -247,6 +247,16 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (obligation_id, component_id)
         )"""
     )
+    # The reply of a session authority turn whose owed row (gateway/authority_replies.py, in that authority's
+    # own store) may still exist: written in the transaction that stores its components, deleted once that
+    # row is released. Retention keeps such a reply's completion evidence while its hold exists, so a
+    # surviving owed row always finds its reply's components, never a pruned reply it would send again.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS authority_reply_holds (
+            obligation_id TEXT PRIMARY KEY,
+            created_at REAL NOT NULL
+        )"""
+    )
     if "redeliveries" not in {row[1] for row in conn.execute("PRAGMA table_info(delivery_components)")}:
         # How many later starts tried an undelivered attachment again (claim_attachment_redelivery).
         add_column_if_missing(conn, "delivery_components", "redeliveries",
@@ -514,7 +524,27 @@ def record_components(obligation_id: str, components: List[Dict[str, Any]]) -> L
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (obligation_id, str(part["id"]), str(part["kind"]), _json.dumps(payload, sort_keys=True),
                  COMPONENT_DELIVERED if part["kind"] == "text" and text_delivered else "pending", now))
+        if any(AUTHORITY_REPLY in part for part in components):
+            conn.execute("INSERT OR IGNORE INTO authority_reply_holds (obligation_id, created_at) VALUES (?, ?)",
+                         (obligation_id, now))
         return _components_unlocked(conn, obligation_id)
+
+
+def release_authority_hold(obligation_id: str) -> None:
+    """The owed row of the reply under *obligation_id* is released: its completion evidence may age out."""
+    with _DB_LOCK, _transaction() as conn:
+        conn.execute("DELETE FROM authority_reply_holds WHERE obligation_id=?", (obligation_id,))
+
+
+def authority_component_owners(obligation_id: str) -> set:
+    """The claims (gateway/authority_replies.py) the stored components of *obligation_id* carry; an empty set
+    when none are stored. Raises when the ledger cannot be read."""
+    with _DB_LOCK, _transaction() as conn:
+        rows = conn.execute(
+            """SELECT DISTINCT json_extract(payload, '$.authority_reply.owner') FROM delivery_components
+               WHERE obligation_id=? AND json_extract(payload, '$.authority_reply') IS NOT NULL""",
+            (obligation_id,)).fetchall()
+    return {row[0] for row in rows}
 
 
 class ReplyNotStored(RuntimeError):
@@ -1264,6 +1294,8 @@ def _prune_unlocked(conn, now: float) -> None:
     held = _held_by_inbound_records(conn)
     if held is None:
         return
+    # So is the reply of a session authority turn whose owed row may still exist (authority_reply_holds).
+    held = [*held, *(row[0] for row in conn.execute("SELECT obligation_id FROM authority_reply_holds"))]
     unheld = "obligation_id NOT IN (SELECT value FROM json_each(?))"
     held_ids = _json.dumps(held)
     # An /acp answer row is the evidence its receipt settles from (and the startup sweep reads before
