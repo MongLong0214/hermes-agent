@@ -19,7 +19,7 @@ from agent.interrupt_control import interrupted_during_api_call_reason
 from agent.turn_failure_copy import exit_reason_failure, stamp_failure
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from agent.message_content import flatten_message_text
-from agent.message_metadata import append_message, stamp_message_timestamp
+from agent.message_metadata import TURN_COMPLETED_METADATA_KEY, append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
 from agent.served_model import result_model_fields
 
@@ -242,9 +242,12 @@ def _recover_final_from_stream(agent, final_response, interrupted, failed) -> tu
     return final_response, False
 
 
-def _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream) -> None:
+def _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream,
+                           completed: bool = False) -> None:
     """Shape the transcript tail before the durable snapshot (scaffolding already dropped
-    and ``final_response`` already stream-recovered by the caller)."""
+    and ``final_response`` already stream-recovered by the caller). ``completed``: the turn
+    completed (finalize_turn's verdict), so a closing row this appends or fills is marked as the
+    turn's completed answer (``TURN_COMPLETED_METADATA_KEY``); a failed turn's close is not."""
     # An interrupt can leave a tool result as the tail; close the sequence so strict
     # providers don't see ``tool → user`` (placeholder: final_response is usually empty).
     if interrupted:
@@ -267,15 +270,22 @@ def _close_transcript_tail(agent, messages, final_response, interrupted, _recove
         # (#65919 §7)
         _tail = messages[-1] if messages else None
         if not isinstance(_tail, dict) or _tail.get("role") != "assistant":
-            append_message(messages, {"role": "assistant", "content": final_response})
+            _closing = {"role": "assistant", "content": final_response}
+            if completed:  # no provider finish_reason on this row: a restart reads the mark instead
+                _closing["display_metadata"] = {TURN_COMPLETED_METADATA_KEY: True}
+            append_message(messages, _closing)
         elif (
             _tail.get("content") != final_response
             and _assistant_row_missing_visible_text(_tail)
             and (_tail.get("tool_calls") or _recovered_from_stream)
         ):
             # Pure tool-call turn or stream-recovered blank (#95514): fill the persisted
-            # blank row's content rather than append a second row.
+            # blank row's content rather than append a second row, marked as the append
+            # branch marks its row (the flush's in-place update of the blank row writes it).
             _tail["content"] = final_response
+            if completed:
+                _tail["display_metadata"] = {**(_tail.get("display_metadata") or {}),
+                                             TURN_COMPLETED_METADATA_KEY: True}
             stamp_message_timestamp(_tail)
             _tail.pop(_DB_PERSISTED_MARKER, None)
             agent._db_flush_scan_prefix = None
@@ -780,7 +790,8 @@ def finalize_turn(
             _raw = final_response
             final_response, _, _ = apply_llm_output_transform(agent, final_response, turn_id=turn_id, logger=logger)
             _store_rewrite_on_tail(agent, messages, _raw, final_response)
-        _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream)
+        _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream,
+                               completed=completed)
         if not interrupted and not failed and not vetoed:
             _micro_compact_after_turn(agent, messages, final_response, logger, effective_task_id)
         agent._persist_session(messages, conversation_history)

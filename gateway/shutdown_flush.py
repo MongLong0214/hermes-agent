@@ -6,7 +6,8 @@ All hooks write atomic JSON payloads under ``<hermes_home>/pending_messages/``:
 ``flush_pending_to_file`` / ``flush_overflow_to_file`` (queue head / FIFO tail, before clear),
 ``recover_pending_to_db`` (at startup, before resume turns; replays via ``SessionDB.append_message``,
 deletes each file on success), ``flush_agent_history_to_file`` (DB flush raised),
-``spool_dropped_transcript_message`` / ``drain_transcript_spool``.
+``spool_dropped_transcript_message`` / ``drain_transcript_spool``, and the inbound turn records
+(``store_inbound_record`` ... ``inbound_event_from_record``) that keep an owner message until its turn ends.
 """
 
 from __future__ import annotations
@@ -78,6 +79,8 @@ def _write_payload(flush_dir: Path, payload: dict[str, Any]) -> Path:
 def _flush_value(flush_dir: Path, kind: str, session_key: str, value: Any, **extra: Any) -> bool:
     """Serialise and write one pending value; return True when a payload was written."""
     try:
+        if inbound_record_exists(getattr(value, "_inbound_record_id", None)):
+            return False  # its inbound record already holds it; a copy here would run it twice
         serialised = _serialise_value(value)
         if serialised is None:
             return False
@@ -196,6 +199,178 @@ def drain_transcript_spool(session_id: str, replay, *, db_known_failing: bool = 
         logger.info("Replayed %d spooled transcript message(s) for %s after DB recovery", replayed,
                     session_id)
     return replayed, remaining
+
+
+# Inbound turn records: one durable store with the pending-message spool above. An owner message's
+# turn writes its record (``inbound-<recovery id>.json``) before it takes the message from the queue and
+# claims the session, and deletes it once the turn has ended; a restart that cut the turn short leaves
+# it, and the next process re-admits the message through its adapter (gateway/run_startup.py). The
+# record holds the whole event, so it runs again as the message it was: same source, receiving bot
+# (``transport_profile``), chat, message id and flags. ``recover_pending_to_db`` never replays one, and
+# the flushes above skip an event whose record is on disk (it would otherwise exist twice).
+INBOUND_TURN_REASON = "inbound_turn"
+_INBOUND_PREFIX = "inbound-"
+_INBOUND_EVENT_FIELDS = (
+    "text", "message_id", "ledger_message_id", "reply_anchor_override", "platform_update_id", "media_urls",
+    "media_types", "media_text_inlined", "reply_to_message_id", "reply_to_text", "reply_to_author_id",
+    "reply_to_author_name", "reply_to_is_own_message", "prompt_response", "auto_skill", "channel_prompt",
+    "channel_context", "internal", "metadata", "allow_gateway_control", "user_id", "user_name",
+    # An edit is its own input (its FIFO row's request id carries the revision: session_authority._admit_native).
+    "edit_revision",
+)
+# Trust signals SessionSource.to_dict() leaves off the wire on purpose; a local record keeps them.
+_INBOUND_SOURCE_FLAGS = ("is_bot", "role_authorized", "delivered_via_upstream_relay")
+
+
+def _inbound_record_path(recovery_id: str) -> Path:
+    # The launch home, like the delivery ledger: a served profile's turn runs under that profile's home
+    # override, but the startup that re-admits the record reads from the launch context.
+    from hermes_constants import get_process_hermes_home
+    spool = get_process_hermes_home() / "pending_messages"
+    make_user_dir(spool, parents=True, exist_ok=True, mode=0o700)
+    return spool / f"{_INBOUND_PREFIX}{recovery_id}.json"
+
+
+# Arrival order of the records: the counter alone orders this process's records (it only increases,
+# so a clock step mid-run cannot reorder two of them); the epoch, read once, puts an earlier process's
+# leftover records first.
+_INBOUND_ORDER_SEQ = itertools.count()
+_INBOUND_EPOCH_NS = time.time_ns()
+
+
+def next_inbound_order() -> list:
+    """Arrival order of a new record: ``[process epoch, sequence]``."""
+    return [_INBOUND_EPOCH_NS, next(_INBOUND_ORDER_SEQ)]
+
+
+def store_inbound_record(event: Any, *, session_key: str, transport_profile: Optional[str],
+                         recovery_id: str, order, run: int = 0) -> None:
+    """Write *event*'s inbound record atomically (temp file, fsync, rename, directory fsync). Raises
+    when the record is not durably on disk; rewriting a record keeps its file and recovery id. *run* is
+    the run of the message the record admits next (0 on arrival; gateway/run_startup.py,
+    _allocate_inbound_run, writes each rerun's before it is admitted)."""
+    from datetime import datetime
+
+    from utils import atomic_json_write
+    source = event.source
+    data: Dict[str, Any] = {name: getattr(event, name, None) for name in _INBOUND_EVENT_FIELDS}
+    data["message_type"] = getattr(event.message_type, "value", event.message_type)
+    stamp = getattr(event, "timestamp", None)
+    data["timestamp"] = stamp.isoformat() if isinstance(stamp, datetime) else None
+    stt_text = getattr(event, "_gateway_pending_stt_text", None)
+    if isinstance(stt_text, str) and stt_text:
+        data["pending_stt_text"] = stt_text
+    data["source"] = {**source.to_dict(),
+                      **{flag: bool(getattr(source, flag, False)) for flag in _INBOUND_SOURCE_FLAGS}}
+    atomic_json_write(_inbound_record_path(recovery_id), {
+        "reason": INBOUND_TURN_REASON, "recovery_id": recovery_id, "session_key": session_key,
+        "transport_profile": transport_profile, "order": list(order), "run": int(run), "event": data,
+    }, mode=0o600, default=str, fsync_dir=True)
+
+
+def set_inbound_record_run(record: Dict[str, Any], run: int) -> None:
+    """Rewrite a stored record with the run it admits next, atomically, everything else as read (raises
+    when it is not durably on disk; the caller then admits nothing)."""
+    from utils import atomic_json_write
+    atomic_json_write(_inbound_record_path(record["recovery_id"]), {**record, "run": int(run)},
+                      mode=0o600, default=str, fsync_dir=True)
+
+
+def inbound_record_run(record: Dict[str, Any]) -> int:
+    """The run a stored record last admitted (``store_inbound_record``); 0 for its first run."""
+    run = record.get("run", 0)
+    return run if isinstance(run, int) and not isinstance(run, bool) and run >= 0 else 0
+
+
+def inbound_record_exists(recovery_id: Any) -> bool:
+    return isinstance(recovery_id, str) and bool(recovery_id) and _inbound_record_path(recovery_id).exists()
+
+
+def discard_inbound_record(recovery_id: str) -> bool:
+    """Delete a record. Only the settlement boundary calls this (gateway/run_inbound.py,
+    _settle_inbound). False when the delete failed (logged; the next start then judges the record)."""
+    try:
+        _inbound_record_path(recovery_id).unlink(missing_ok=True)
+        return True
+    except OSError as exc:
+        logger.warning("Could not delete inbound record %s: %s", recovery_id, exc)
+        return False
+
+
+def load_inbound_records() -> list:
+    """Every readable record, in arrival order. An unreadable file is kept and logged, never deleted."""
+    from hermes_constants import get_process_hermes_home
+    spool = get_process_hermes_home() / "pending_messages"
+    records = []
+    for path in spool.glob(f"{_INBOUND_PREFIX}*.json") if spool.is_dir() else ():
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            valid = (isinstance(record, dict) and record.get("reason") == INBOUND_TURN_REASON
+                     and isinstance(record.get("recovery_id"), str) and isinstance(record.get("session_key"), str)
+                     and isinstance(record.get("event"), dict) and isinstance(record["event"].get("source"), dict))
+        except Exception:
+            valid = False
+        if not valid:
+            logger.warning("Unreadable inbound record %s kept for manual inspection", path)
+            continue
+        records.append(record)
+    return sorted(records, key=lambda r: (list(r.get("order") or []), r["recovery_id"]))
+
+
+def inbound_record_ids_on_disk() -> list:
+    """The recovery id of every inbound record file on disk, readable or not (an unreadable one is kept
+    too). Raises when the spool exists but cannot be listed: that is never "no records"."""
+    from hermes_constants import get_process_hermes_home
+    spool = get_process_hermes_home() / "pending_messages"
+    if not spool.exists():
+        return []
+    return [path.name[len(_INBOUND_PREFIX):-len(".json")] for path in spool.iterdir()
+            if path.name.startswith(_INBOUND_PREFIX) and path.name.endswith(".json")]
+
+
+def inbound_record_ids(event: Any) -> list:
+    """Every record an event answers for: its own and those of the messages folded into it."""
+    own = getattr(event, "_inbound_record_id", None)
+    return [*([own] if own else []), *getattr(event, "_inbound_carried", ())]
+
+
+def carry_inbound_records(into: Any, absorbed: Any) -> None:
+    """*absorbed* was merged into *into*, replaced by it, or steered into its running turn: it has no
+    turn of its own now, so its records stay on disk until *into*'s turn settles them (they are never
+    deleted at the merge). *absorbed* is marked so nothing settles them separately."""
+    if into is None or absorbed is None or into is absorbed:
+        return
+    ids = inbound_record_ids(absorbed)
+    if not ids:
+        return
+    into._inbound_carried = [*getattr(into, "_inbound_carried", ()), *ids]
+    absorbed._inbound_absorbed = True
+
+def inbound_event_from_record(record: Dict[str, Any]) -> Any:
+    """The ``MessageEvent`` a record holds, flags included (``internal`` stays as stored)."""
+    from datetime import datetime
+
+    from gateway.platforms.event import MessageEvent, MessageType
+    from gateway.session import SessionSource
+    data = record["event"]
+    source = SessionSource.from_dict(data["source"])
+    for flag in _INBOUND_SOURCE_FLAGS:
+        setattr(source, flag, bool(data["source"].get(flag, False)))
+    fields = {name: data[name] for name in _INBOUND_EVENT_FIELDS if name in data}
+    for name in ("media_urls", "media_types", "media_text_inlined"):
+        fields[name] = list(fields.get(name) or [])
+    fields["metadata"] = dict(fields.get("metadata") or {})
+    for name in ("internal", "reply_to_is_own_message"):
+        fields[name] = bool(fields.get(name, False))
+    fields["allow_gateway_control"] = bool(fields.get("allow_gateway_control", True))
+    stamp = data.get("timestamp")
+    if isinstance(stamp, str) and stamp:
+        fields["timestamp"] = datetime.fromisoformat(stamp)
+    event = MessageEvent(message_type=MessageType(data.get("message_type") or MessageType.TEXT.value),
+                         source=source, **fields)
+    if isinstance(data.get("pending_stt_text"), str):
+        event._gateway_pending_stt_text = data["pending_stt_text"]
+    return event
 
 
 def _json_safe(value: Any) -> bool:
@@ -374,6 +549,8 @@ def recover_pending_spool(session_db=None, *, session_resolver=None) -> tuple[in
                 # not automatic DB insertion. Skip them silently.
                 if payload.get("reason") == AGENT_HISTORY_REASON:
                     continue
+                if payload.get("reason") == INBOUND_TURN_REASON:
+                    continue  # re-admitted as the owner's message at startup, never replayed as a row
                 if _recover_one_payload(session_db, path, payload,
                                         session_resolver=session_resolver,
                                         blocked_sessions=blocked_sessions):

@@ -600,10 +600,12 @@ class SessionAuthority:
         if (scope := _lease_scope.get()) is not None:
             scope.write_started = True
         native_write_started.set(True)  # shielded from here: a cancelled caller may still commit
+        authorize = session_retry_admission.compose(rewrite, self._admission_gate(fence))
+        if record_id := getattr(event, '_inbound_record_id', None):
+            authorize = _marking_inbound_record(authorize, record_id)
         return await tracked_write(self, partial(
             self._admit_native_write, principal_id='messaging:' + identity, session_id=ref.session_id,
-            request_id=request_id, payload=payload,
-            authorize=session_retry_admission.compose(rewrite, self._admission_gate(fence)),
+            request_id=request_id, payload=payload, authorize=authorize,
             raw=getattr(event, 'raw_message', None)),
             then=admitted, ordered=True, after=lambda _receipt: self._schedule_admitted(committed[0]))
 
@@ -1421,6 +1423,40 @@ def backfill_compression_created_sources(db):
     if stamped:
         logging.getLogger(__name__).info('Stamped created_source on %d compressed session row(s)', stamped)
     return stamped
+
+
+# ``state_meta`` key naming the arrival record (gateway/shutdown_flush.py, inbound turn records) a native
+# input was committed from. Written in that admission's own write transaction, so whatever kills the
+# process between the commit and the record's release, the next start finds the record handed off by its
+# own id (gateway/run_startup.py, _inbound_handed_to_authority): an id the payload never carries, so no
+# ``pre_gateway_dispatch`` rewrite, missing platform id or redelivery changes what it matches.
+INBOUND_RECORD_KEY_PREFIX = 'inbound_record_admission:'
+
+
+def _marking_inbound_record(authorize, record_id):
+    """*authorize*, then the mark that this NEW admission holds arrival record *record_id* (an exact
+    replay of an existing row writes nothing: that row was committed from its own record)."""
+    def guard(conn):
+        authorize(conn)
+        conn.execute('INSERT OR REPLACE INTO state_meta(key, value) VALUES(?, ?)',
+                     (INBOUND_RECORD_KEY_PREFIX + str(record_id), '1'))
+    return guard
+
+
+def inbound_record_admitted(db, record_id) -> bool:
+    """Whether a native admission in *db* was committed from arrival record *record_id*. Raises when the
+    store cannot answer."""
+    return db._read_one('SELECT 1 FROM state_meta WHERE key=?', (INBOUND_RECORD_KEY_PREFIX + str(record_id),)) is not None
+
+
+def prune_inbound_record_marks(db, keep) -> None:
+    """Drop the marks of arrival records no longer on disk (*keep*: the ids still there): a mark is needed
+    only while its record may be left beside its admission."""
+    import json
+    db._execute_write(lambda conn: conn.execute(
+        "DELETE FROM state_meta WHERE key >= ? AND key < ? AND substr(key, ?) NOT IN (SELECT value FROM json_each(?))",
+        (INBOUND_RECORD_KEY_PREFIX, INBOUND_RECORD_KEY_PREFIX[:-1] + chr(ord(INBOUND_RECORD_KEY_PREFIX[-1]) + 1),
+         len(INBOUND_RECORD_KEY_PREFIX) + 1, json.dumps(sorted(keep)))))
 
 
 async def initialize_session_authority(runner, *, profile_id, instance_id, db=None, register=True):

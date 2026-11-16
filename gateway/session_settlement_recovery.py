@@ -183,6 +183,16 @@ def commit_and_publish(authority, live, ref, row, response, outcome, captured, s
     # Compaction, redaction and outcome flags are CPU-only.
     prepared = prepare_result(row, response, outcome, captured)
     admission_id = row['admission_id']
+    # An owner message's reply is owed, and claimed by this incarnation, in the transaction that commits
+    # its answer (gateway/authority_replies.py): no moment has the answer persisted and the reply unowed.
+    from gateway.authority_replies import reply_record
+    try:
+        reply = reply_record(authority, live, row, response)
+    except Exception:
+        # Never stands between a finished answer and its settlement: the reply then goes out as before,
+        # tracked by the components its sender stores.
+        logger.exception('Owing the reply of admission %s with its answer failed', admission_id)
+        reply = None
     # ``live`` is the drain's own entry: a delete committing on the loop after this write may
     # already have dropped it from ``authority.sessions``.
     with live.event_stream.lock:
@@ -191,7 +201,7 @@ def commit_and_publish(authority, live, ref, row, response, outcome, captured, s
     try:
         settlement['settled'], settlement['response'] = finish_result(
             authority.db, epoch=authority.epoch, row=row, response=response, outcome=outcome,
-            result=captured, prepared=prepared, transfers=transfers)
+            result=captured, prepared=prepared, transfers=transfers, reply_record=reply)
         with live.event_stream.lock:
             live.settling.pop(admission_id, None)
             _publish_completion(authority, live, ref, row, settlement['settled'], settlement['response'], captured)

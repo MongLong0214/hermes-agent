@@ -169,6 +169,67 @@ from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
 from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
 
 
+def _inbound_row_metadata(event: Any) -> dict:
+    """``{"inbound_recovery_id": ..., "inbound_absorbed_ids": [...]}`` for the user row of a turn whose
+    message has an inbound record (gateway/shutdown_flush.py), else ``{}``: the message's own record
+    and the records of the messages merged into it or replaced by it before the turn, whose answer is
+    this row's answer. A restart finds each of them answered on this row (gateway/run_startup.py,
+    _inbound_record_answer)."""
+    if getattr(event, "_inbound_row_id", None):
+        recovery_id, absorbed = event._inbound_row_id, getattr(event, "_inbound_row_absorbed", ())
+    else:
+        recovery_id, absorbed = getattr(event, "_inbound_record_id", None), getattr(event, "_inbound_carried", ())
+    if not (isinstance(recovery_id, str) and recovery_id):
+        # A session authority's FIFO turn names the admission its reply is owed under instead: a later start
+        # skips this row's turn marker: the store owes its reply (gateway/authority_replies.py).
+        from gateway.delivery_ledger import is_authority_answer_ref
+        ref = getattr(event, "_inbound_answer_ref", None)
+        return {"authority_answer_ref": ref} if is_authority_answer_ref(ref) else {}
+    absorbed = [rid for rid in absorbed or () if isinstance(rid, str) and rid and rid != recovery_id]
+    run = getattr(event, "_inbound_run", 0)  # fixed before admission (run_startup.py, _allocate_inbound_run)
+    return {"inbound_recovery_id": recovery_id, **({"inbound_absorbed_ids": absorbed} if absorbed else {}),
+            **({"inbound_run": run} if isinstance(run, int) and run > 0 else {})}
+
+
+def _inbound_owes_nothing(event: Any) -> None:
+    """The turn of *event* completed and owes no reply (a muted wake, intentional silence, a result a
+    newer run superseded, a refusal before the run): the explicit end that lets the settlement boundary
+    release its message's inbound records (gateway/run_inbound.py, INBOUND_NO_REPLY). An empty reply
+    without it proves nothing and keeps them."""
+    from gateway.run_inbound import INBOUND_NO_REPLY
+    if event is not None:
+        event._inbound_outcome = INBOUND_NO_REPLY
+
+
+def _inbound_reply_kind(agent_result: Any, failed_early: bool = False) -> str:
+    """What the turn's reply is to its owner message (delivery_ledger.REPLY): the run's answer, or a
+    notice when the run produced none (it failed, was interrupted, or stopped part-way). Each is owed
+    under its own obligation, so a notice never stands in for an answer the transcript holds."""
+    from gateway.delivery_ledger import REPLY_ANSWER, REPLY_NOTICE
+    if failed_early or not isinstance(agent_result, dict) or any(
+            agent_result.get(key) for key in ("failed", "interrupted", "partial")):
+        return REPLY_NOTICE
+    return REPLY_ANSWER
+
+
+def _owes_tracked_reply(adapter: Any, answer_ref: Optional[str]) -> bool:
+    """The reply is an owner message's (it has an answer reference) and goes out through an adapter
+    that tracks its components (platforms/base.py, owe_explicit_reply)."""
+    from gateway.platforms.base import BasePlatformAdapter
+    return bool(answer_ref) and isinstance(adapter, BasePlatformAdapter)
+
+
+def _inbound_answer_ref_of(row_metadata: Any) -> Optional[str]:
+    """The ledger reference of the answer to the row's message, this run of it (delivery_ledger.
+    inbound_answer_ref), or None when the row names no record."""
+    from gateway.delivery_ledger import inbound_answer_ref, is_authority_answer_ref
+    recovery_id = (row_metadata or {}).get("inbound_recovery_id")
+    if not recovery_id:
+        ref = (row_metadata or {}).get("authority_answer_ref")
+        return ref if is_authority_answer_ref(ref) else None
+    return inbound_answer_ref(recovery_id, row_metadata.get("inbound_run", 0))
+
+
 class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):
     """Agent-turn execution for GatewayRunner (see module docstring)."""
 
@@ -229,13 +290,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         return BasePlatformAdapter.extract_local_files(_strip_media_directives(text).strip())[1]
 
     @staticmethod
-    def _acp_queued_send_text(text: Any) -> Any:
+    def _acp_queued_send_text(text: Any, *, owner_reply: bool = False) -> Any:
         """The text the queued first-response send leaves: that send strips only explicit ``MEDIA:``
         attachments and keeps image references and bare file paths visible, so they are its text."""
         from gateway.run import _strip_response_attachments_for_direct_send
         if not isinstance(text, str):
             return text
-        return _strip_response_attachments_for_direct_send(text, BasePlatformAdapter)
+        return _strip_response_attachments_for_direct_send(text, BasePlatformAdapter, owner_reply=owner_reply)
 
     @classmethod
     def _acp_is_model_answer(cls, agent_result: Any, sent_text: Optional[Callable[[Any], Any]] = None) -> bool:
@@ -264,13 +325,16 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         return all(cls._acp_is_answer_text(sent_text(agent_result.get(key)))
                    for key in ("answer_origin", "answer_body", "final_response"))
 
-    async def _acp_first_response_admission(self, turn_ctx: Any, delivery_result: Any) -> Any:
+    async def _acp_first_response_admission(self, turn_ctx: Any, delivery_result: Any, *,
+                                            owner_reply: bool = False) -> Any:
         """The admission the queued first response may carry: the managed turn's, only when that
-        response is its model answer. Otherwise the notice goes out ordinarily and the receipt is
-        settled as a failed turn (the admission stays on turn_ctx for the follow-up's start record)."""
+        response (an owner message's, *owner_reply*, stripped as its send strips it) is its model answer.
+        Otherwise the notice goes out ordinarily and the receipt is settled as a failed turn (the
+        admission stays on turn_ctx for the follow-up's start record)."""
         from gateway import acp_managed_ingress
         admission = getattr(turn_ctx, "acp_admission", None)
-        if admission is None or self._acp_is_model_answer(delivery_result, self._acp_queued_send_text):
+        if admission is None or self._acp_is_model_answer(
+                delivery_result, lambda text: self._acp_queued_send_text(text, owner_reply=owner_reply)):
             return admission
         with suppress(Exception):
             await asyncio.to_thread(acp_managed_ingress.abort_failed_turn, admission)
@@ -312,6 +376,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         resolved = await self._hmwa_resolve_session(event, source)
         if resolved is None:
+            _inbound_owes_nothing(event)  # refused before the run
             return
         source, session_entry, session_key = resolved
         prepared, _session_env_tokens = await self._hmwa_prepare_turn(
@@ -319,6 +384,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         )
         if not isinstance(prepared, self._PreparedTurn):
             await self._acp_release_failed_turn(event)  # a refusal before the run is never the answer
+            if not prepared:
+                _inbound_owes_nothing(event)
             return prepared
         history, message_text = prepared.history, prepared.message_text
 
@@ -338,6 +405,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # (a /new may move session_entry.session_id while the old run is still unwinding).
             from gateway.run_heartbeat_acceptance import heartbeat_owner_is_current
             if not heartbeat_owner_is_current(self, event, session_key):
+                _inbound_owes_nothing(event)
                 return
             _run_start_session_id = session_entry.session_id
             _turn_started_monotonic = time.monotonic()
@@ -351,6 +419,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 # Persist the coherent context+channel pair before execution: a crash during the
                 # human turn may be followed by an internal startup-resume on the next process.
                 await self._persist_prompt_pins(session_key, _run_start_session_id)
+            # The reply's obligation (``_inbound_answer_ref``) was fixed with the run at the claim
+            # (gateway/run_inbound.py), before agent:start above and before any error reply.
+            _row_inbound = _inbound_row_metadata(event)
             agent_result = await self._run_agent(
                 message=message_text, context_prompt=prepared.context_prompt, history=history, source=_turn_source,
                 session_id=_run_start_session_id, session_key=session_key,
@@ -364,12 +435,19 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 reply_expected=event.reply_expected,
                 persist_user_display_metadata={
                     "gateway_input_owner": prepared.persistence_owner, **persisted_user_metadata_for_event(event),
-                    **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event)},
+                    **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event),
+                    # Names the inbound record on the user row, so a restart can tell this turn answered.
+                    **_row_inbound},
                 message_type=event.message_type,
                 scheduled_heartbeat=bool(getattr(event, "_heartbeat_session_id", None)),
                 acp_admission=getattr(event, "_acp_admission", None),
             )
             _turn_seconds = time.monotonic() - _turn_started_monotonic
+            # The run produced its answer, which the agent stores itself: a notice this turn sends instead
+            # (it raises later) never ends the message (delivery_ledger.ANSWER_STORED).
+            from gateway.delivery_ledger import REPLY_ANSWER
+            event._inbound_answer_stored = _inbound_reply_kind(agent_result) == REPLY_ANSWER and bool(
+                str(agent_result.get("final_response") or "").strip())
 
             # A queued (/queue) chain answered the LAST message of the chain, so the outer final
             # send (bracketed by the adapter against this event) must be ledgered under that
@@ -379,6 +457,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 _terminal_inbound = agent_result.get("queued_terminal_inbound_id")
                 if _terminal_inbound:
                     event.ledger_message_id = str(_terminal_inbound)
+                if "queued_terminal_inbound_id" in agent_result:
+                    # The chain's final is owed under its last message's inbound record, when it has one.
+                    event._inbound_answer_ref = agent_result.get("queued_terminal_inbound_record")
+                if agent_result.get("inbound_settle_groups"):
+                    # The records of the follow-ups the chain ran, each group owed its own follow-up's answer.
+                    event._inbound_groups = [*(getattr(event, "_inbound_groups", None) or ()),
+                                             *agent_result["inbound_settle_groups"]]
                 if "queued_terminal_notification_category" in agent_result:
                     event.metadata["notification_category"] = agent_result["queued_terminal_notification_category"]
                 if isinstance(agent_result.get("_notification_reply_muted"), bool):
@@ -393,6 +478,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
             if not self._is_session_run_current(_quick_key, run_generation):
                 self._hmwa_discard_stale_result(source, _quick_key, run_generation)
+                _inbound_owes_nothing(event)  # superseded by a newer run of the session
                 return None
 
             response, _intentional_silence, agent_messages = await self._hmwa_shape_agent_response(
@@ -411,6 +497,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             agent_failed_early, hidden_reasoning_incomplete, is_context_overflow_failure = (
                 self._hmwa_classify_turn_failure(agent_result, history, session_entry)
             )
+            event._inbound_reply_kind = _inbound_reply_kind(agent_result, agent_failed_early)
             if not self._acp_is_model_answer(agent_result, self._acp_final_send_text):
                 # No model answer (failure, timeout, overflow, interruption, a tool-only, empty or
                 # silent reply): what goes out is a notice, not the managed task's answer.
@@ -788,7 +875,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         self, message: str, context_prompt: str, history: list[dict[str, Any]],
         source: SessionSource, session_id: str, session_key: str | None = None,
         run_generation: Optional[int] = None, event_message_id: Optional[str] = None,
-        scheduled_heartbeat: bool = False,
+        scheduled_heartbeat: bool = False, answer_ref: Optional[str] = None,
     ) -> dict[str, Any]:
         """Forward the message to a remote Hermes API server instead of running a local AIAgent.
 
@@ -846,6 +933,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             None if scheduled_heartbeat
             else self._proxy_stream_consumer(source, event_message_id, _thread_metadata, _run_still_current)
         )
+        if _stream_consumer and _owes_tracked_reply(_stream_consumer.adapter, answer_ref):
+            _stream_consumer.show_owner_reply_text()  # the reply to an owner message is shown as its other lanes show it
         stream_task = asyncio.create_task(_stream_consumer.run()) if _stream_consumer else None
 
         _adapter = self._delivery_adapter_for(source)
@@ -1285,10 +1374,15 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         except Exception as _stts_err:
             logger.debug("Could not set up streaming TTS consumer: %s", _stts_err)
 
-    async def _run_agent_stream_consumer_task(self, stream_consumer_holder: list) -> None:
-        """Wait (up to 10s) for the stream consumer to be created inside run_sync, then run it."""
+    async def _run_agent_stream_consumer_task(self, stream_consumer_holder: list,
+                                              answer_ref: Optional[str] = None) -> None:
+        """Wait (up to 10s) for the stream consumer to be created inside run_sync, then run it. The reply
+        it streams to an owner message (*answer_ref*, ``_owes_tracked_reply``) is shown as its other lanes
+        show it."""
         for _ in range(200):
             if stream_consumer_holder[0] is not None:
+                if answer_ref and _owes_tracked_reply(stream_consumer_holder[0].adapter, answer_ref):
+                    stream_consumer_holder[0].show_owner_reply_text()
                 await stream_consumer_holder[0].run()
                 return
             await asyncio.sleep(0.05)
@@ -1725,10 +1819,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
     async def _run_agent_deliver_first_response(
         self, turn_ctx: TurnContext, adapter: Any, response: Any, result: Any, stream_task: Any,
-    ) -> None:
-        """Deliver the first response before a queued follow-up runs, unless streaming already did."""
+    ) -> bool:
+        """Deliver the first response before a queued follow-up runs, unless streaming already did.
+        Returns whether it reached the chat: its text, and for a message with an inbound record every
+        component (the ledger-off proof). That message is owed under its record and run; its records
+        are settled once the obligation's stored components read back delivered (gateway/run_inbound.py,
+        _settle_inbound)."""
         if turn_ctx.mute_notification_reply:
-            return
+            return False
         session_key = turn_ctx.session_key
         _sc = turn_ctx.stream_consumer_holder[0]
         if _sc and stream_task:
@@ -1765,6 +1863,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             display_kind=turn_ctx.persist_user_display_kind, reply_expected=turn_ctx.reply_expected)
         # Failed turns deliver their text but never their attachments (completed-turn parity).
         _deliver_media = not _delivery_result.get("failed")
+        # A message with an inbound record is owed under that record and run (platforms/base.py,
+        # _record_delivery_obligation), the identity a restart owes its answer under. Read like the
+        # other turn-context fields added after it (``acp_admission``): a narrower context may lack it.
+        _row_ref = _inbound_answer_ref_of(getattr(turn_ctx, "persist_user_display_metadata", None))
+        _text_delivered = False
+        _owed, _owed_delivered = None, False
         if first_response:
             logger.info(
                 "Queued follow-up for session %s: final text delivery confirmed; delivering explicit media before continuing."
@@ -1772,33 +1876,56 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 "Queued follow-up for session %s: final stream delivery not confirmed; sending first response before continuing.",
                 session_key or "?",
             )
-            try:
-                _text_delivered = await self._deliver_queued_first_response(
-                    first_response, source=turn_ctx.source, adapter=adapter,
-                    metadata=turn_ctx._status_thread_metadata, event_message_id=turn_ctx.event_message_id,
-                    text_already_delivered=_already_streamed,
-                    deliver_media=_deliver_media, stream_consumer=_sc,
-                    # The text send records a delivery-ledger obligation under this key, keyed on
-                    # the raw inbound id (the anchor above is only the reply target).
-                    session_key=session_key, inbound_message_id=turn_ctx.inbound_message_id,
-                    # Only the managed turn's model answer carries its admission (its ledgered send
-                    # settles the receipt); any other first response settles it as a failed turn.
-                    acp_admission=await self._acp_first_response_admission(turn_ctx, _delivery_result),
-                )
-            except Exception as e:
-                logger.warning("Failed to send first response before queued message: %s", e)
+            # An owner message's first response: its components (the text this lane sends, and each
+            # MEDIA: file a completed turn uploads) are stored before anything is sent; the text goes out
+            # below, the uploads after it, each recorded (platforms/base.py, owe_explicit_reply).
+            if _owes_tracked_reply(adapter, _row_ref):
+                from gateway.run import _strip_response_attachments_for_direct_send
+                _owed = await adapter.owe_explicit_reply(
+                    turn_ctx.source, session_key, _row_ref,
+                    first_response if _already_streamed
+                    else _strip_response_attachments_for_direct_send(first_response, adapter, owner_reply=True),
+                    first_response, attachments=_deliver_media)
+            if _owed is not None and _owed.withheld:
+                # Its components could not be stored: nothing of it is sent (delivery_ledger.
+                # ReplyNotStored). The message's record stays, and the next start owes it from its transcript.
+                logger.warning("Queued follow-up for session %s: the first response was not stored, so it is "
+                               "not sent", session_key or "?")
             else:
-                # One source of truth for "this turn's final already reached the chat": the normal
-                # completion path (`_hmwa_deliver_turn_response`) consults ``already_sent`` on the
-                # result the queued lane hands back. Every early `return result` after this point
-                # (follow-up text refused, stale goal continuation) otherwise re-sends the text the
-                # fallback just delivered — the #81052 duplicate. A REFUSED send reports False, and
-                # the completion send stays the fallback so the user is not left with nothing.
-                if _text_delivered and isinstance(result, dict):
-                    result["already_sent"] = True
-                    # The queued lane already uploaded this response's MEDIA: attachments; without
-                    # this the completion path's already_sent rescan uploads every file twice.
-                    result["media_already_delivered"] = _deliver_media
+                try:
+                    _text_delivered = await self._deliver_queued_first_response(
+                        first_response, source=turn_ctx.source, adapter=adapter,
+                        metadata=turn_ctx._status_thread_metadata, event_message_id=turn_ctx.event_message_id,
+                        text_already_delivered=_already_streamed,
+                        deliver_media=_deliver_media and _owed is None, stream_consumer=_sc,
+                        # The text send records a delivery-ledger obligation under this key, keyed on
+                        # the raw inbound id (the anchor above is only the reply target).
+                        session_key=session_key,
+                        inbound_message_id=f"inbound:{_row_ref}" if _row_ref else turn_ctx.inbound_message_id,
+                        # Only the managed turn's model answer carries its admission (its ledgered send
+                        # settles the receipt); any other first response settles it as a failed turn.
+                        acp_admission=await self._acp_first_response_admission(
+                            turn_ctx, _delivery_result, owner_reply=_owed is not None),
+                        owner_reply=_owed is not None,
+                    )
+                except Exception as e:
+                    logger.warning("Failed to send first response before queued message: %s", e)
+                else:
+                    # One source of truth for "this turn's final already reached the chat": the normal
+                    # completion path (`_hmwa_deliver_turn_response`) consults ``already_sent`` on the
+                    # result the queued lane hands back. Every early `return result` after this point
+                    # (follow-up text refused, stale goal continuation) otherwise re-sends the text the
+                    # fallback just delivered — the #81052 duplicate. A REFUSED send reports False, and
+                    # the completion send stays the fallback so the user is not left with nothing.
+                    if _owed is not None:
+                        # A refused text sends nothing more: the uploads stay owed with it.
+                        _owed_delivered = await _owed.finish(text_delivered=_text_delivered,
+                                                             metadata=turn_ctx._status_thread_metadata)
+                    if _text_delivered and isinstance(result, dict):
+                        result["already_sent"] = True
+                        # The queued lane already uploaded this response's MEDIA: attachments; without
+                        # this the completion path's already_sent rescan uploads every file twice.
+                        result["media_already_delivered"] = _deliver_media
         # Release deferred bg-review notifications: pop (no double-fire in base.py's finally) and call.
         _bg_cb = self._pop_post_delivery_callback(adapter, session_key, turn_ctx.run_generation)
         if callable(_bg_cb):
@@ -1806,6 +1933,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 _bg_result = _bg_cb()
                 if inspect.isawaitable(_bg_result):
                     await _bg_result
+        # Every component of an owner message's first response, or the text of any other.
+        return bool(first_response) and bool(_text_delivered) and (_owed is None or _owed_delivered)
 
     async def _run_agent_queued_followup(
         self, turn_ctx: TurnContext, adapter: Any, pending: Optional[str], pending_event: Any,
@@ -1838,7 +1967,17 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         # Interrupted: discard the response ("Operation interrupted." is noise).
         if not result.get("interrupted"):
-            await self._run_agent_deliver_first_response(turn_ctx, adapter, response, result, stream_task)
+            _sent = await self._run_agent_deliver_first_response(turn_ctx, adapter, response, result, stream_task)
+            # This level's message, and those folded into it, are answered by that first response: their
+            # records go now if its obligation reads back delivered (gateway/run_inbound.py,
+            # _settle_inbound), and otherwise stay; the turn's end tries them again with the same proof.
+            _row = getattr(turn_ctx, "persist_user_display_metadata", None) or {}
+            _row_ref = _inbound_answer_ref_of(_row)
+            if _row_ref:
+                from gateway.delivery_ledger import InboundObligation
+                await self._settle_inbound(
+                    [_row.get("inbound_recovery_id"), *(_row.get("inbound_absorbed_ids") or ())],
+                    InboundObligation.to(session_key, _row_ref, source, sent=_sent))
 
         updated_history = result.get("messages", history)
         next_source, next_message, next_session_key = source, pending, session_key
@@ -1943,7 +2082,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     persist_user_message=next_persist_message, persist_user_display_kind=next_display_kind,
                     reply_expected=next_reply_expected, persist_user_display_metadata={
                         **display_metadata_for_event(pending_event),
-                        **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event)} or None,
+                        **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
+                        **_inbound_row_metadata(pending_event)} or None,
                 )
         except asyncio.CancelledError:
             await _run_followup_processing_hook(
@@ -1955,7 +2095,25 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             raise
         await _run_followup_processing_hook(
             _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.SUCCESS)
+        # The drained message's own turn has ended, unless a restart cut that turn short (its record then
+        # stays for the next process, as the outer turn's would). Its records go back up the chain in the
+        # result as a group of their own, owed this follow-up's answer (its row's record and run): the
+        # outer turn hands them to the adapter (_adopt_queued_terminal, run_inbound.py,
+        # _settle_inbound_record), which settles them once that answer reads back delivered, the chain's
+        # final or the first response a deeper follow-up was sent after.
+        from gateway.run import _should_clear_resume_pending_after_turn
+        from gateway.shutdown_flush import inbound_record_ids
+        _followup_ids, _group = inbound_record_ids(pending_event), None
+        _followup_ref = _inbound_answer_ref_of(_inbound_row_metadata(pending_event))
+        if _followup_ids and not (self._draining and not _should_clear_resume_pending_after_turn(followup_result)):
+            _group = (_followup_ref, _followup_ids)
+            pending_event._inbound_absorbed = True
+            pending_event._inbound_record_id = pending_event._inbound_record_order = None
+            pending_event._inbound_carried = []
         merged = _preserve_queued_followup_history_offset(result, followup_result)
+        if _group is not None and isinstance(merged, dict):
+            _deeper = followup_result.get("inbound_settle_groups") if isinstance(followup_result, dict) else None
+            merged = {**merged, "inbound_settle_groups": [*(_deeper or ()), _group]}
         # The TERMINAL turn of the chain owns the ledger identity for the outer final send, which
         # the adapter brackets against the event that OPENED the chain. Without this the terminal
         # reply is recorded under the first message's id, so a first reply that was refused (flood
@@ -1966,6 +2124,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             merged = {
                 **merged,
                 "queued_terminal_inbound_id": next_inbound_id,
+                "queued_terminal_inbound_record": _followup_ref,
                 "queued_terminal_display_kind": next_display_kind,
                 "queued_terminal_reply_expected": next_reply_expected,
                 "queued_terminal_source": next_source,
@@ -2289,6 +2448,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 message=message, context_prompt=context_prompt, history=history, source=source,
                 session_id=session_id, session_key=session_key, run_generation=run_generation,
                 event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat,
+                answer_ref=_inbound_answer_ref_of(persist_user_display_metadata),
             )
             # The remote turn is this admission's executed turn (``TurnRunner.run_sync`` records
             # the local one): without it a finite run would settle as a no-execution refusal.
@@ -2339,7 +2499,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         progress_task = spawn(turn_runner.send_progress_messages()) if disp.needs_progress_queue else None
         log_task = spawn(self._run_agent_write_tool_log(disp.log_queue)) if disp.log_mode_enabled else None
         # The stream consumer is created inside run_sync; this task polls for it.
-        stream_task = spawn(self._run_agent_stream_consumer_task(turn_ctx.stream_consumer_holder))
+        stream_task = spawn(self._run_agent_stream_consumer_task(
+            turn_ctx.stream_consumer_holder,
+            _inbound_answer_ref_of(getattr(turn_ctx, "persist_user_display_metadata", None))))
         tracking_task = spawn(self._run_agent_track_agent(turn_ctx))
         _interrupt_detected = asyncio.Event()  # shared with backup check
         interrupt_monitor = spawn(self._run_agent_monitor_for_interrupt(turn_ctx, _interrupt_detected))
@@ -2365,9 +2527,19 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             await self._run_agent_finalize_streaming_tts(turn_ctx, adapter)
             pending_event, pending = await self._run_agent_drain_pending(result, adapter, source, session_key)
             if pending_event or pending:
-                return await self._run_agent_queued_followup(
-                    turn_ctx, adapter, pending, pending_event, response, result, stream_task,
-                )
+                try:
+                    return await self._run_agent_queued_followup(
+                        turn_ctx, adapter, pending, pending_event, response, result, stream_task,
+                    )
+                except BaseException as exc:
+                    # This level's answer was already sent (or attempted) and owed under its own record:
+                    # whatever the turn sends for a chain that raised past it (its error notice) answers
+                    # the follow-up, never this message, so it cannot take over this message's
+                    # obligation (gateway/run_inbound.py, the settlement boundary).
+                    if getattr(exc, "_inbound_answer_ref", None) is None:
+                        with suppress(Exception):
+                            exc._inbound_answer_ref = _inbound_answer_ref_of(_inbound_row_metadata(pending_event)) or ""
+                    raise
         finally:
             await self._run_agent_cleanup_turn_tasks(
                 turn_ctx, progress_task=progress_task, log_task=log_task, interrupt_monitor=interrupt_monitor,
