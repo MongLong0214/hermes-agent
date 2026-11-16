@@ -119,3 +119,56 @@ async def test_an_authority_reply_uploads_each_attachment_as_the_bytes_its_own_c
     await _wait_for(lambda: not adapter._background_tasks and _statuses(authority).get(_TEXT) == 'terminal', 15)
     assert uploads == [b'FIRST']
     assert _components() == [('text', 'delivered'), ('media', 'delivered'), ('media', 'blocked')]
+
+
+@pytest.mark.asyncio
+async def test_an_authority_reply_past_its_retry_bound_is_parked_until_an_explicit_resume(monkeypatch, capsys):
+    from gateway import delivery_ledger as ledger
+
+    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'fixture-user')
+    process = await _process(monkeypatch, 'first', [])
+    runner, adapter, authority = process
+    await _answering(monkeypatch, process, 'answer')
+    refusing = [True]
+    plain_send = adapter.send
+
+    async def send(chat_id, content, reply_to=None, metadata=None):
+        if refusing[0]:
+            return SendResult(success=False, error='transient connection failure')
+        return await plain_send(chat_id, content, reply_to=reply_to, metadata=metadata)
+    monkeypatch.setattr(adapter, 'send', send)
+    source = adapter.build_source(chat_id='owner-chat', chat_type='dm', user_id='fixture-user')
+    await adapter.handle_message(MessageEvent(text=_TEXT, source=source, message_id='m1'))
+    await _wait_for(lambda: not adapter._background_tasks and _statuses(authority).get(_TEXT) == 'terminal', 15)
+    [(kind, state)] = _components()  # its text is stored and owed: the send was refused
+    assert kind == 'text' and state != 'delivered'
+    with ledger._transaction() as conn:  # its retry budget is spent, by a process that is gone
+        conn.execute('UPDATE delivery_obligations SET attempts=?, owner_pid=-1, owner_started_at=NULL',
+                     (ledger.MAX_ATTEMPTS,))
+    runner._running = True
+
+    async def start():  # one later start's resumption of owed replies (on connect), by a new process
+        with ledger._transaction() as conn:
+            conn.execute('UPDATE delivery_obligations SET owner_pid=-1, owner_started_at=NULL')
+        runner._authority_replies_resumed = set()
+        runner._schedule_resume_pending_sessions()
+        await _wait_for(lambda: all(t.done() for t in runner._background_tasks), 15)
+
+    for _ in range(ledger.MAX_REACTIVATIONS):
+        await start()
+    assert [part['kind'] for part in ledger.parked_parts()] == ['text']
+    await start()  # parked: no start sends it again
+    assert adapter.sent == [] and [part['kind'] for part in ledger.parked_parts()] == ['text']
+    from types import SimpleNamespace
+
+    from hermes_cli.gateway_deliveries import cmd_gateway_deliveries
+    [owed] = ledger.owed_authority_replies()
+    capsys.readouterr()
+    cmd_gateway_deliveries(SimpleNamespace(deliveries_command='list', inbound=None))
+    assert owed['answer_ref'] in capsys.readouterr().out  # listed under the admission it answers
+    cmd_gateway_deliveries(SimpleNamespace(deliveries_command='resume', inbound=owed['answer_ref']))
+    assert 'Resumed 1 parked reply part' in capsys.readouterr().out and ledger.parked_parts() == []
+    refusing[0] = False
+    await start()
+    [sent] = adapter.sent  # once, marked as a possible duplicate, as every reactivated send is
+    assert sent.endswith('\n\nanswer') and _components() == [('text', 'delivered')]

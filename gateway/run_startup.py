@@ -704,6 +704,14 @@ class GatewayStartupMixin:
             _AGENT_PENDING_SENTINEL, _auto_continue_freshness_window, _is_fresh_gateway_interruption,
         )
         window = _auto_continue_freshness_window()
+        # The owner-message replies a session authority's turns still owe (no inbound record holds them).
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass  # a synchronous caller (no loop): the next start or reconnect resumes them
+        else:
+            self._track_startup_task(self._retain_background_task(asyncio.create_task(
+                self._resume_authority_replies(platform))))
         candidates = self._resume_pending_candidates(platform)
         if candidates is None:
             return 0
@@ -791,15 +799,60 @@ class GatewayStartupMixin:
             if len(targets) < len(batch) or self._is_session_running(session_key):
                 continue
             live.update(record["recovery_id"] for record, _event, _adapter in targets)
-            task = self._retain_background_task(asyncio.create_task(
-                self._readmit_session_records(session_key, targets)))
-            if getattr(self, "_startup_restore_in_progress", False):
-                tasks = getattr(self, "_startup_restore_tasks", None)
-                if tasks is None:
-                    tasks = self._startup_restore_tasks = []
-                tasks.append(task)
+            self._track_startup_task(self._retain_background_task(asyncio.create_task(
+                self._readmit_session_records(session_key, targets))))
             logger.info("Re-admitting %d stored owner message(s) for %s", len(targets), session_key)
         return set(sessions)
+
+    def _track_startup_task(self, task) -> None:
+        """A recovery task the startup restore waits for, while it is in progress."""
+        if getattr(self, "_startup_restore_in_progress", False):
+            tasks = getattr(self, "_startup_restore_tasks", None)
+            if tasks is None:
+                tasks = self._startup_restore_tasks = []
+            tasks.append(task)
+
+    async def _resume_authority_replies(self, platform=None) -> None:
+        """The owner-message replies session authority turns gave that are still owed
+        (delivery_ledger.owed_authority_replies; no inbound record holds them): each, once per process and
+        once its bot is connected (re-called on reconnect, scoped to ``platform``), gets what a stored
+        message's reply gets from a later start (``_settle_stored_inbound``): the ledger redelivered, a text
+        whose retry budget is spent reactivated a bounded number of starts and then parked until
+        ``hermes gateway deliveries resume``, and the attachments it still owes sent through the
+        validated-snapshot sender, each tried a bounded number of starts, then parked."""
+        from gateway.delivery_ledger import InboundObligation, owed_authority_replies
+        try:
+            owed = await asyncio.to_thread(owed_authority_replies)
+        except Exception:
+            logger.warning("Could not list the replies session authority turns still owe; none resumed", exc_info=True)
+            return
+        resumed = self.__dict__.setdefault("_authority_replies_resumed", set())
+        due = []
+        for item in owed:
+            try:
+                source = SessionSource(platform=Platform(item["platform"]), chat_id=str(item["chat_id"]),
+                                       thread_id=item.get("thread_id"), profile=item.get("profile"))
+            except (KeyError, TypeError, ValueError):
+                logger.warning("Owed reply %s names no deliverable chat; it stays", item.get("obligation_id"))
+                continue
+            if item["obligation_id"] in resumed or (platform is not None and source.platform != platform):
+                continue
+            adapter = self._delivery_adapter_for(source)
+            if not isinstance(adapter, BasePlatformAdapter):
+                continue  # its bot is offline: the reconnect re-calls this
+            resumed.add(item["obligation_id"])
+            due.append((InboundObligation.to(item["session_key"], item["answer_ref"], source), source, adapter))
+        if not due:
+            return
+        with _log_suppressed(logging.WARNING, "Redelivering owed replies failed: %s"):
+            await self._redeliver_pending_obligations()
+        for obligation, source, adapter in due:
+            with _log_suppressed(logging.WARNING, "Reactivating an owed reply's expired text failed: %s",
+                                 exc_info=True):
+                await self._reactivate_expired_reply(obligation)
+            with _log_suppressed(logging.WARNING, "Redelivering an owed reply's attachments failed: %s",
+                                 exc_info=True):
+                await self._redeliver_owed_attachments(obligation, source, adapter)
 
     def _inbound_record_target(self, record: dict):
         """``(event, adapter)``: the stored event, its routing identity restored from the record's

@@ -329,6 +329,34 @@ def authority_answer_ref(admission_id: str) -> str:
     return f"admission:{admission_id}"
 
 
+def is_authority_answer_ref(answer_ref: Any) -> bool:
+    return isinstance(answer_ref, str) and answer_ref.startswith("admission:")
+
+
+# Payload key, on each stored component of a reply owed under an admission (``authority_answer_ref``), naming
+# that reply and where it goes: such a reply has no inbound record a later start could recover it from, so
+# the ledger is what lists it (``owed_authority_replies``) for the bounded text reactivation, the attachment
+# redelivery and the parking a stored message's reply gets.
+AUTHORITY_REPLY = "authority_reply"
+
+
+def owed_authority_replies() -> List[Dict[str, Any]]:
+    """Every reply owed under an admission (``AUTHORITY_REPLY``) that still has a component not delivered:
+    ``{obligation_id, answer_ref, session_key, platform, chat_id, thread_id, profile}``, oldest first.
+    Raises when the ledger cannot be read."""
+    import json as _json
+    with _DB_LOCK, _transaction() as conn:
+        rows = conn.execute(
+            """SELECT obligation_id, json_extract(payload, '$.authority_reply') FROM delivery_components
+               WHERE state != ? AND json_extract(payload, '$.authority_reply') IS NOT NULL
+               ORDER BY updated_at, rowid""", (COMPONENT_DELIVERED,)).fetchall()
+    owed: Dict[str, Dict[str, Any]] = {}
+    for obligation_id, target in rows:
+        if obligation_id not in owed:
+            owed[obligation_id] = {"obligation_id": obligation_id, **_json.loads(target)}
+    return list(owed.values())
+
+
 # What a reply is to the owner message it goes to (``REPLY`` on each of its stored components). An answer
 # is the run's answer. A notice is what a run sends instead of one (an error or interruption notice): it has
 # an obligation of its own, so it never stands in for the answer of the same message and run. A notice

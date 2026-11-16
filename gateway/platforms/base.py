@@ -4698,11 +4698,17 @@ class BasePlatformAdapter(ABC):
         if not answer_ref:
             return None, []
         from gateway.delivery_ledger import (
-            ANSWER_STORED, CUT_SHORT, REPLY, REPLY_ANSWER, REPLY_NOTICE, InboundObligation, ReplyNotStored,
-            ledger_enabled, record_components)
+            ANSWER_STORED, AUTHORITY_REPLY, CUT_SHORT, REPLY, REPLY_ANSWER, REPLY_NOTICE, InboundObligation,
+            ReplyNotStored, is_authority_answer_ref, ledger_enabled, record_components)
         kind = kind or REPLY_ANSWER
         flags = {**({CUT_SHORT: True} if cut_short else {}),
                  **({ANSWER_STORED: True} if answer_stored and kind == REPLY_NOTICE else {})}
+        if is_authority_answer_ref(answer_ref):
+            # No inbound record names this reply: the ledger lists it for later starts (owed_authority_replies).
+            flags[AUTHORITY_REPLY] = {
+                "answer_ref": answer_ref, "session_key": session_key,
+                "platform": str(getattr(source.platform, "value", source.platform)), "chat_id": source.chat_id,
+                "thread_id": getattr(source, "thread_id", None), "profile": getattr(source, "profile", None)}
         try:
             if not await asyncio.to_thread(ledger_enabled):
                 return None, []

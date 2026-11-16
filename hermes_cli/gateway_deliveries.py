@@ -13,10 +13,11 @@ import sys
 
 
 def _replies_by_record() -> dict:
-    """reply obligation id -> the id of the stored owner message that reply settles."""
-    from gateway.delivery_ledger import inbound_record_replies
+    """reply obligation id -> the id of the stored owner message that reply settles, or for the reply of a
+    session authority's turn its admission reference (``admission:<id>``)."""
+    from gateway.delivery_ledger import inbound_record_replies, owed_authority_replies
     from gateway.shutdown_flush import load_inbound_records
-    owners = {}
+    owners = {reply["obligation_id"]: reply["answer_ref"] for reply in owed_authority_replies()}
     for record in load_inbound_records():
         try:
             owners.update(dict.fromkeys(inbound_record_replies(record), record["recovery_id"]))
