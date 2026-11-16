@@ -4704,11 +4704,14 @@ class BasePlatformAdapter(ABC):
         flags = {**({CUT_SHORT: True} if cut_short else {}),
                  **({ANSWER_STORED: True} if answer_stored and kind == REPLY_NOTICE else {})}
         if is_authority_answer_ref(answer_ref):
-            # No inbound record names this reply: the ledger lists it for later starts (owed_authority_replies).
+            # No inbound record names this reply: the ledger lists it for later starts (owed_authority_replies),
+            # with the bot that received the message (``transport_profile``), the one a later send must use.
+            from gateway.session_identity import transport_profile_of
             flags[AUTHORITY_REPLY] = {
                 "answer_ref": answer_ref, "session_key": session_key,
                 "platform": str(getattr(source.platform, "value", source.platform)), "chat_id": source.chat_id,
-                "thread_id": getattr(source, "thread_id", None), "profile": getattr(source, "profile", None)}
+                "thread_id": getattr(source, "thread_id", None), "profile": getattr(source, "profile", None),
+                "transport_profile": transport_profile_of(source)}
         try:
             if not await asyncio.to_thread(ledger_enabled):
                 return None, []

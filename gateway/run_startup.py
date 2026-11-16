@@ -821,6 +821,7 @@ class GatewayStartupMixin:
         ``hermes gateway deliveries resume``, and the attachments it still owes sent through the
         validated-snapshot sender, each tried a bounded number of starts, then parked."""
         from gateway.delivery_ledger import InboundObligation, owed_authority_replies
+        from gateway.session_identity import restore_identity
         try:
             owed = await asyncio.to_thread(owed_authority_replies)
         except Exception:
@@ -836,6 +837,15 @@ class GatewayStartupMixin:
                 logger.warning("Owed reply %s names no deliverable chat; it stays", item.get("obligation_id"))
                 continue
             if item["obligation_id"] in resumed or (platform is not None and source.platform != platform):
+                continue
+            try:
+                # The bot that received the message, as an inbound record's re-admission restores it: with that
+                # identity pinned, delivery fails closed while that bot is offline, never another bot of the
+                # runtime the message was routed to.
+                restore_identity(source, runner=self, transport_profile=item.get("transport_profile"))
+            except Exception:
+                logger.warning("Owed reply %s: its receiving bot could not be restored; it stays owed",
+                               item["obligation_id"], exc_info=True)
                 continue
             adapter = self._delivery_adapter_for(source)
             if not isinstance(adapter, BasePlatformAdapter):
