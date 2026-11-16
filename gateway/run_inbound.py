@@ -1419,6 +1419,14 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         _owned, _authority_reply = (False, None) if _reservation is not None else (
             await self._hm_authority_admission(event, source, _quick_key, is_internal))
         if _owned:
+            _admission = getattr(event, "_authority_admission_id", None)
+            if _admission and not is_internal:
+                # The reply is the owner message's, from the FIFO turn of this admission: the adapter
+                # delivering it owes it under that admission, through the owner-reply sender
+                # (platforms/base.py, the adapter's final; delivery_ledger.authority_answer_ref).
+                from gateway.delivery_ledger import authority_answer_ref
+                _incoming._authority_admission_id = _admission
+                _incoming._inbound_ledger_ref = authority_answer_ref(_admission)
             return _authority_reply
 
         # Evict a leaked/reaped ``_running_agents`` slot before the busy-session fast-path.

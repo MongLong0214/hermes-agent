@@ -4817,6 +4817,42 @@ class BasePlatformAdapter(ABC):
             return _OwedReply(self, source, session_key, None, [], extracted, withheld=True)
         return _OwedReply(self, source, session_key, obligation_id, held, extracted)
 
+    async def deliver_owner_reply(self, event: MessageEvent, session_key: str, response: Any, answer_ref: str) -> bool:
+        """Send the reply a session authority's FIFO turn gave an owner message, with no adapter lifecycle
+        waiting on it (gateway/session_ingress.py, deliver_response: the drain after a restart, a busy
+        follow-up's observer): what the adapter's final does with an owner message's reply. It is parsed by
+        the owner-reply parse, its components are stored under *answer_ref* before the first send (a
+        component an earlier send already delivered is not sent again; a reply that cannot be stored sends
+        nothing), its text goes out ledgered under that obligation, and each attachment through the one
+        validated-snapshot sender (``_deliver_owed_attachments``). True when something was sent and at
+        least one send succeeded, or nothing was left to send."""
+        from gateway.delivery_ledger import ReplyNotStored
+        text, ttl = self._unwrap_ephemeral(response)
+        if not text:
+            return True
+        extracted = await self._extract_response_content(text, event, session_key,
+                                                         is_ephemeral_response=ttl > 0, owed=True)
+        try:
+            owed_id, held = await self._record_reply_components(
+                event.source, session_key, None if self._final_unledgered(event, ttl > 0) else answer_ref, extracted)
+        except ReplyNotStored:
+            return False
+        metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
+        results: list = []
+        text_done = any(c.get("id") == "text" and c.get("state") == "delivered" for c in held)
+        event._inbound_ledger_ref = answer_ref  # the text's ledger row is this obligation's
+        try:
+            if extracted.text_content and not text_done:
+                await self._send_final_text(event, session_key, extracted.text_content, metadata, ttl > 0, ttl,
+                                            results.append)
+            await self._deliver_owed_attachments(
+                event, extracted, metadata, obligation_id=owed_id, held=held, session_key=session_key,
+                record_delivery=results.append, anything_sent=bool(results) or text_done)
+        finally:
+            event._inbound_ledger_ref = None
+        return any(getattr(result, "success", False) for result in results if result is not None) or (
+            not results and text_done)
+
     async def redeliver_owed_attachments(self, source: Any, obligation_id: str, held: list, *,
                                          session_key: str = "", metadata: Optional[Dict[str, Any]] = None) -> None:
         """A later start's half of an owner message's reply (gateway/run_startup.py, _settle_stored_inbound):

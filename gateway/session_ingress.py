@@ -88,7 +88,10 @@ async def admit_message(authority, event):
     if accepted is not None and not accepted.done():
         accepted.set_result(None)
     try:
-        return await asyncio.shield(waiter)
+        reply = await asyncio.shield(waiter)
+        # This admission's settled turn answered: its reply is owed under the admission (deliver_response).
+        event._authority_admission_id = receipt.admission_id
+        return reply
     except RuntimeStoreError as exc:
         row = get_session_admission(authority.db, admission_id=receipt.admission_id)
         if row is not None and row['status'] == 'terminal':
@@ -468,7 +471,7 @@ async def deliver_settled(authority, admission_id):
     delivered = False
     try:
         with await _execution_scope(authority, home):
-            delivered = await deliver_response(adapter, event, session_key, response)
+            delivered = await deliver_response(adapter, event, session_key, response, admission_id=admission_id)
     except Exception:
         logger.exception('Delivery of settled admission %s failed', admission_id)
     finally:
@@ -480,10 +483,17 @@ async def deliver_settled(authority, admission_id):
             authority, admission_id, ProcessingOutcome.SUCCESS if delivered else ProcessingOutcome.FAILURE)
 
 
-async def deliver_response(adapter, event, session_key, response):
+async def deliver_response(adapter, event, session_key, response, *, admission_id=None):
     """Send a turn's reply; whether it was delivered (``_process_message_background``'s verdict:
-    nothing to send, or at least one send that succeeded)."""
+    nothing to send, or at least one send that succeeded). The reply of an admission's settled turn to
+    an owner message (*admission_id*, or the one ``admit_message`` stamped on *event*) is that message's
+    reply: it goes through the adapter's owner-reply sender, owed under the admission
+    (``BasePlatformAdapter.deliver_owner_reply``)."""
     from gateway.platforms.base import _thread_metadata_for_event, _mark_notify_metadata
+    admission_id = admission_id or getattr(event, '_authority_admission_id', None)
+    if admission_id and not event.internal and callable(getattr(adapter, 'deliver_owner_reply', None)):
+        from gateway.delivery_ledger import authority_answer_ref
+        return await adapter.deliver_owner_reply(event, session_key, response, authority_answer_ref(admission_id))
     text, ttl = adapter._unwrap_ephemeral(response)
     if not text:
         return True
@@ -518,6 +528,8 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
         event._turn_marker_handoff = getattr(adapter, 'gateway_runner', None) is not None
         try:
             response = await adapter._message_handler(event)
+            # The reply the admission's settled turn gave is owed under it (deliver_response).
+            delivery_event._authority_admission_id = getattr(event, '_authority_admission_id', None)
             # The ledgered send releases the marker off the event it sends.
             _move_marker(event, delivery_event)
             delivery_event._turn_marker_handoff = event._turn_marker_handoff

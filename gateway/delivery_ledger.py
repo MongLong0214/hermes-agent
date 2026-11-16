@@ -321,6 +321,14 @@ def inbound_answer_ref(recovery_id: str, run: Any = 0) -> str:
     return f"{recovery_id}#{run}" if isinstance(run, int) and run > 0 else str(recovery_id)
 
 
+def authority_answer_ref(admission_id: str) -> str:
+    """The ledger reference of the reply a session authority's FIFO turn gives an owner message: its
+    admission, which that FIFO executes once (a turn lost across a restart pauses, never re-runs), so one
+    reference names the one reply however it is delivered (the waiting adapter lifecycle, or the drain
+    after a restart: gateway/session_ingress.py, deliver_response)."""
+    return f"admission:{admission_id}"
+
+
 # What a reply is to the owner message it goes to (``REPLY`` on each of its stored components). An answer
 # is the run's answer. A notice is what a run sends instead of one (an error or interruption notice): it has
 # an obligation of its own, so it never stands in for the answer of the same message and run. A notice

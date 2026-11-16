@@ -1,0 +1,121 @@
+"""An owner message's reply from a session authority's FIFO turn is owed like the in-process path's.
+
+Every started gateway runs owner text through the session authority's durable FIFO. Its reply is the
+owner message's reply all the same: parsed by the one owner-reply parse (each ``MEDIA:`` declaration is
+an attachment the reply requires, never chat text), stored component by component before the first
+send, each attachment checked right before its own send and uploaded as a snapshot of the bytes that
+check approved, and a text whose retry budget is spent reactivated by later starts a bounded number of
+times, then parked until ``hermes gateway deliveries resume``. The obligation is keyed to the FIFO's
+admission, which the authority executes once.
+
+Real GatewayRunner, adapter, SessionAuthority, drain and ``execute_admission`` over SQLite; only the
+agent turn is a stand-in.
+"""
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from gateway.platforms.base import SendResult
+from gateway.platforms.event import MessageEvent
+from tests.gateway.test_owner_message_authority_handoff import _process
+from tests.gateway.test_owner_message_during_canonical_peer_turn import _media_policy
+from tests.gateway.test_shared_busy_receive_loop import _statuses, _wait_for
+
+_TEXT = 'owner: the report?'
+
+
+def _components():
+    from gateway import delivery_ledger
+    with delivery_ledger._transaction() as conn:
+        return [(kind, state) for kind, state in conn.execute(
+            'SELECT kind, state FROM delivery_components ORDER BY rowid').fetchall()]
+
+
+async def _answering(monkeypatch, process, reply):
+    """*process*'s agent turn answers every message with *reply*."""
+    from gateway.session_results import execution_result
+    runner = process[0]
+
+    async def turn(event, source, quick_key, run_generation):
+        execution_result.get()['result'] = {'final_response': reply, 'messages': []}
+        return reply
+    monkeypatch.setattr(runner, '_handle_message_with_agent', turn)
+
+
+async def _owner_turn(monkeypatch, reply, *, lane='waiting'):
+    """One owner message answered with *reply* by an authority FIFO turn: its live adapter lifecycle sends
+    the reply (``waiting``), or the process dies after the FIFO committed the message and the next start's
+    restored FIFO turn sends it with no waiter (``recovered``). Returns the process that sent it."""
+    from gateway.run_runtime import recover_profile_native_sessions
+
+    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'fixture-user')
+    first = await _process(monkeypatch, 'first', [])
+    runner, adapter, authority = first
+    await _answering(monkeypatch, first, reply)
+    source = adapter.build_source(chat_id='owner-chat', chat_type='dm', user_id='fixture-user')
+    event = MessageEvent(text=_TEXT, source=source, message_id='m1')
+    if lane == 'waiting':
+        await adapter.handle_message(event)
+        await _wait_for(lambda: not adapter._background_tasks and _statuses(authority).get(_TEXT) == 'terminal', 15)
+        return first
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)  # the drain never starts: killed first
+    arrival = asyncio.ensure_future(adapter.handle_message(event))
+    await _wait_for(lambda: _statuses(authority).get(_TEXT) == 'queued')
+    in_flight = [arrival, *adapter._background_tasks]
+    for task in in_flight:
+        task.cancel()
+    await asyncio.gather(*in_flight, return_exceptions=True)
+    nxt = await _process(monkeypatch, 'second', [])
+    await _answering(monkeypatch, nxt, reply)
+    runner2, adapter2, authority2 = nxt
+    runner2._running = True
+    await runner2._ledger_answered_inbound_records()
+    await recover_profile_native_sessions(runner2, authority2)
+    await _wait_for(lambda: _statuses(authority2).get(_TEXT) == 'terminal' and adapter2.sent
+                    and not adapter2._background_tasks and not authority2.pending_deliveries, 15)
+    return nxt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('lane', ['waiting', 'recovered'])
+async def test_an_authority_reply_owes_a_declared_attachment_that_is_gone_and_never_shows_its_declaration(
+        monkeypatch, tmp_path, lane):
+    _runner, adapter, _authority = await _owner_turn(
+        monkeypatch, f'answer\nMEDIA:{tmp_path / "report.log"}', lane=lane)
+    assert adapter.sent and adapter.sent[0] == 'answer'  # the declaration is the attachment, never chat text
+    assert not any('MEDIA:' in text for text in adapter.sent)  # (the chat is told once the file is gone)
+    assert _components() == [('text', 'delivered'), ('media', 'missing')]
+
+
+@pytest.mark.asyncio
+async def test_an_authority_reply_uploads_each_attachment_as_the_bytes_its_own_check_approved(monkeypatch, tmp_path):
+    allowed = tmp_path / 'allowed'
+    allowed.mkdir()
+    first, second, secret = allowed / 'first.pdf', allowed / 'second.pdf', tmp_path / 'secret.pdf'
+    first.write_bytes(b'FIRST')
+    second.write_bytes(b'SECOND')
+    secret.write_bytes(b'FORBIDDEN')
+    _media_policy(monkeypatch, strict=True, allow=allowed)
+    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'fixture-user')
+    process = await _process(monkeypatch, 'first', [])
+    runner, adapter, authority = process
+    await _answering(monkeypatch, process, f'answer\nMEDIA:{first}\nMEDIA:{second}')
+    held, resume, uploads = asyncio.Event(), asyncio.Event(), []
+
+    async def document(*, chat_id, file_path, **kwargs):
+        if Path(file_path).read_bytes() == b'FIRST':
+            held.set()
+            await resume.wait()
+        uploads.append(Path(file_path).read_bytes())
+        return SendResult(success=True, message_id='doc')
+    monkeypatch.setattr(adapter, 'send_document', document)
+    source = adapter.build_source(chat_id='owner-chat', chat_type='dm', user_id='fixture-user')
+    await adapter.handle_message(MessageEvent(text=_TEXT, source=source, message_id='m1'))
+    await asyncio.wait_for(held.wait(), 10)
+    second.unlink()
+    second.symlink_to(secret)  # swapped for a file outside the allowlist after the reply was parsed
+    resume.set()
+    await _wait_for(lambda: not adapter._background_tasks and _statuses(authority).get(_TEXT) == 'terminal', 15)
+    assert uploads == [b'FIRST']
+    assert _components() == [('text', 'delivered'), ('media', 'delivered'), ('media', 'blocked')]
