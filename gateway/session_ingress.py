@@ -471,7 +471,8 @@ async def deliver_settled(authority, admission_id):
     delivered = False
     try:
         with await _execution_scope(authority, home):
-            delivered = await deliver_response(adapter, event, session_key, response, admission_id=admission_id)
+            event._authority_admission_id = admission_id  # this admission's settled reply (deliver_response)
+            delivered = await deliver_response(adapter, event, session_key, response)
     except Exception:
         logger.exception('Delivery of settled admission %s failed', admission_id)
     finally:
@@ -483,14 +484,14 @@ async def deliver_settled(authority, admission_id):
             authority, admission_id, ProcessingOutcome.SUCCESS if delivered else ProcessingOutcome.FAILURE)
 
 
-async def deliver_response(adapter, event, session_key, response, *, admission_id=None):
+async def deliver_response(adapter, event, session_key, response):
     """Send a turn's reply; whether it was delivered (``_process_message_background``'s verdict:
     nothing to send, or at least one send that succeeded). The reply of an admission's settled turn to
-    an owner message (*admission_id*, or the one ``admit_message`` stamped on *event*) is that message's
-    reply: it goes through the adapter's owner-reply sender, owed under the admission
+    an owner message (the admission stamped on *event*: ``admit_message``, ``deliver_settled``) is that
+    message's reply: it goes through the adapter's owner-reply sender, owed under the admission
     (``BasePlatformAdapter.deliver_owner_reply``)."""
     from gateway.platforms.base import _thread_metadata_for_event, _mark_notify_metadata
-    admission_id = admission_id or getattr(event, '_authority_admission_id', None)
+    admission_id = getattr(event, '_authority_admission_id', None)
     if admission_id and not event.internal and callable(getattr(adapter, 'deliver_owner_reply', None)):
         from gateway.delivery_ledger import authority_answer_ref
         return await adapter.deliver_owner_reply(event, session_key, response, authority_answer_ref(admission_id))
