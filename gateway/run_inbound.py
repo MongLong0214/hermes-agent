@@ -1288,15 +1288,17 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         # A failed admit stays the authority's answer (refusal notice or turn error), never a
         # pending legacy turn: that would run unadmitted, outside the FIFO's order.
         note_busy_admitting(event)
-        self._hand_inbound_records_to_authority(event)
+        self._hand_inbound_records_to_authority(getattr(event, "_inbound_arrival", None) or event)
         return True, await admit_message(authority, event)
 
     def _hand_inbound_records_to_authority(self, event: MessageEvent) -> None:
         """The inbound record stored on arrival holds the message only until the session authority's
         FIFO commits it: from that commit on, the admission row is its durable copy and the FIFO owns
         what a restart does with it (a turn lost mid-run pauses for /discard, never re-runs). The record
-        then goes, so a restart cannot run the message a second time beside the FIFO. A refused admit
-        commits nothing and keeps it for the adapter to settle as any message that left unclaimed."""
+        then goes, so a restart cannot run the message a second time beside the FIFO; a kill before it
+        goes leaves it marked handed off in the commit itself (session_authority.inbound_record_admitted).
+        A refused admit commits nothing and keeps it for the adapter to settle as any message that left
+        unclaimed."""
         if not getattr(event, "_inbound_record_id", None):
             return
         from gateway.session_ingress import busy_commit
@@ -1410,6 +1412,10 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
 
         # A reserved follow-up came out of the in-process FIFO and holds the slot itself: admitted to
         # the authority's FIFO instead, that FIFO's drain would wait on this very reservation.
+        if event is not _incoming and getattr(_incoming, "_inbound_record_id", None):
+            # A rewritten event (a pre-dispatch hook) has none of the arrival's private attributes: the
+            # admission it commits names the arrival record, which the hand-off below then releases.
+            event._inbound_record_id, event._inbound_arrival = _incoming._inbound_record_id, _incoming
         _owned, _authority_reply = (False, None) if _reservation is not None else (
             await self._hm_authority_admission(event, source, _quick_key, is_internal))
         if _owned:

@@ -977,41 +977,41 @@ class GatewayStartupMixin:
     def _inbound_handed_to_authority(self, record: dict) -> bool:
         """Whether a session authority's FIFO holds the message *record* stores, queued, running or done.
         The adapter releases a message's arrival record once that FIFO commits it (gateway/run_inbound.py,
-        _hand_inbound_records_to_authority), so a kill between the commit and the release leaves both. The
-        FIFO row is found on the record's session under its own identity (gateway/session_authority.py,
-        _admit_native): the platform message id as its request id, an edit's with its revision; a message
-        without one by the route, arrival time and text its envelope stores. Raises when a store cannot
-        answer."""
-        import json
-
+        _hand_inbound_records_to_authority), so a kill between the commit and the release leaves both.
+        The commit names the record it came from, in its own transaction
+        (session_authority.inbound_record_admitted): matched on that id, whatever rewrote the message or
+        whether it has a platform id. A message with one is also matched on the FIFO row's request id (the
+        platform id, an edit's with its revision) on the record's session, for a row committed before
+        admissions named their record. Raises when a store cannot answer."""
         from gateway.session_authorities import admission_owner, all_authorities
+        from gateway.session_authority import inbound_record_admitted
+        authorities = all_authorities(self)
+        if any(inbound_record_admitted(authority.db, record["recovery_id"]) for authority in authorities):
+            return True
         data = record["event"]
-        entry = self.session_store.lookup_by_session_key_existing(record["session_key"])
-        if entry is None or not entry.session_id:
-            return False  # no session: nothing could have admitted it
         message_id = data.get("message_id")
-        request_id = None
-        if message_id:
-            revision = data.get("edit_revision")
-            request_id = str(message_id) + (f":edit:{revision}" if revision else "")
-        for authority in all_authorities(self):
+        entry = self.session_store.lookup_by_session_key_existing(record["session_key"]) if message_id else None
+        if entry is None or not entry.session_id:
+            return False
+        revision = data.get("edit_revision")
+        request_id = str(message_id) + (f":edit:{revision}" if revision else "")
+        for authority in authorities:
             targets = tuple(dict.fromkeys(sid for sid in (entry.session_id, admission_owner(authority, entry.session_id))
                                           if sid))
-            marks = ",".join("?" * len(targets))
-            if request_id is not None:
-                if authority.db._read_one(f"SELECT 1 FROM session_admissions WHERE target_session_id IN ({marks}) "
-                                          "AND request_id = ? LIMIT 1", (*targets, request_id)):
-                    return True
-                continue
-            for row in authority.db._read_all(f"SELECT payload_json FROM session_admissions WHERE target_session_id "
-                                              f"IN ({marks}) ORDER BY seq DESC", targets):
-                payload = json.loads(row["payload_json"])
-                envelope = payload.get("native_text_v1") if isinstance(payload, dict) else None
-                if (isinstance(envelope, dict) and not (envelope.get("event") or {}).get("message_id")
-                        and envelope.get("route") == record["session_key"]
-                        and envelope.get("timestamp") == data.get("timestamp") and payload.get("text") == data.get("text")):
-                    return True
+            if authority.db._read_one(f"SELECT 1 FROM session_admissions WHERE target_session_id IN "
+                                      f"({','.join('?' * len(targets))}) AND request_id = ? LIMIT 1",
+                                      (*targets, request_id)):
+                return True
         return False
+
+    def _prune_inbound_record_marks(self, keep) -> None:
+        """Drop each session authority's marks of arrival records no longer on disk (best effort)."""
+        from gateway.session_authorities import all_authorities
+        from gateway.session_authority import prune_inbound_record_marks
+        for authority in all_authorities(self):
+            with _log_suppressed(logging.WARNING, "Pruning the inbound record marks of %s failed: %s",
+                                 getattr(authority, "profile_id", "?")):
+                prune_inbound_record_marks(authority.db, keep)
 
     async def _ledger_answered_inbound_records(self) -> int:
         """Boot pass, before the marker recovery and the delivery sweep: every stored message of an
@@ -1032,6 +1032,8 @@ class GatewayStartupMixin:
                 except Exception:
                     logger.warning("Reading the stored answer of %s failed; kept", record["recovery_id"],
                                    exc_info=True)
+        with suppress(OSError):  # a spool that cannot be listed keeps every mark
+            await asyncio.to_thread(self._prune_inbound_record_marks, shutdown_flush.inbound_record_ids_on_disk())
         return owed
 
     async def _owe_stored_answer(self, record: dict) -> Tuple[str, Optional[str]]:

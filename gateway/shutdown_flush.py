@@ -317,6 +317,17 @@ def load_inbound_records() -> list:
     return sorted(records, key=lambda r: (list(r.get("order") or []), r["recovery_id"]))
 
 
+def inbound_record_ids_on_disk() -> list:
+    """The recovery id of every inbound record file on disk, readable or not (an unreadable one is kept
+    too). Raises when the spool exists but cannot be listed: that is never "no records"."""
+    from hermes_constants import get_process_hermes_home
+    spool = get_process_hermes_home() / "pending_messages"
+    if not spool.exists():
+        return []
+    return [path.name[len(_INBOUND_PREFIX):-len(".json")] for path in spool.iterdir()
+            if path.name.startswith(_INBOUND_PREFIX) and path.name.endswith(".json")]
+
+
 def inbound_record_ids(event: Any) -> list:
     """Every record an event answers for: its own and those of the messages folded into it."""
     own = getattr(event, "_inbound_record_id", None)
