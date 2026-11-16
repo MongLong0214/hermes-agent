@@ -291,6 +291,38 @@ async def test_cancelled_drain_keeps_delivery_and_collection_owned(tmp_path, mon
 
 
 @pytest.mark.asyncio
+async def test_a_settled_reply_whose_event_cannot_carry_its_admission_is_still_owed_under_it(tmp_path, monkeypatch):
+    """The drain names a settled reply's admission on the event it delivers; an event that cannot hold
+    that stamp is delivered all the same as that admission's reply, through the owner-reply sender."""
+    from gateway.delivery_ledger import authority_answer_ref
+    db, authority = _authority(tmp_path, monkeypatch)
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+    monkeypatch.setattr(recovery, '_release_media', lambda owner, admission_id: None)
+    owed = []
+
+    class Event:
+        __slots__ = ('internal',)  # no __dict__: nothing can be stamped on it
+
+        def __init__(self):
+            self.internal = False
+
+    class Adapter:
+        async def deliver_owner_reply(self, event, session_key, response, answer_ref):
+            owed.append((session_key, response, answer_ref))
+            return True
+
+    async def execute(owner, ref, row):
+        owner.pending_deliveries[row['admission_id']] = (Adapter(), Event(), 'route', 'reply', None)
+        return 'reply'
+
+    monkeypatch.setattr('gateway.session_finite.execute_finite_admission', execute)
+    with db:
+        receipt = await _submit(authority, 'owner text')
+        await asyncio.wait_for(authority._drain(REF), 5)
+    assert owed == [('route', 'reply', authority_answer_ref(receipt.admission_id))]
+
+
+@pytest.mark.asyncio
 async def test_cancelled_drain_stays_cancelled_when_its_delivery_fails(tmp_path, monkeypatch):
     db, authority = _authority(tmp_path, monkeypatch)
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)

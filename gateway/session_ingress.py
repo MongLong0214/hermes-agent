@@ -24,6 +24,9 @@ busy_acceptance = ContextVar('busy_acceptance', default=None)
 # commit task, which command barriers and /restart wait on): ``busy_acceptance`` may already resolve
 # once the input's FIFO position is fixed behind an earlier input of its chat still capturing.
 busy_commit = ContextVar('busy_commit', default=None)
+# ``(event, admission_id)`` while ``deliver_settled`` delivers that admission's settled reply for that event:
+# ``deliver_response`` reads the admission from here when the event cannot carry the stamp itself.
+_settled_reply: ContextVar = ContextVar('settled_reply', default=None)
 # ``_validate_native`` clauses about the message's own content, safe to name to the sender's chat.
 _CONTENT_CLAUSES = frozenset({
     'text', 'auto_skill', 'channel_prompt', 'channel_context', 'reply_expected',
@@ -475,8 +478,17 @@ async def deliver_settled(authority, admission_id):
     delivered = False
     try:
         with await _execution_scope(authority, home):
-            event._authority_admission_id = admission_id  # this admission's settled reply (deliver_response)
-            delivered = await deliver_response(adapter, event, session_key, response)
+            # This admission's settled reply (deliver_response); the adapter's owner-reply sender settles
+            # the owed row from the stamp. An event that cannot hold it is still sent as that reply.
+            try:
+                event._authority_admission_id = admission_id
+            except (AttributeError, TypeError):
+                pass
+            settled = _settled_reply.set((event, admission_id))
+            try:
+                delivered = await deliver_response(adapter, event, session_key, response)
+            finally:
+                _settled_reply.reset(settled)
     except Exception:
         logger.exception('Delivery of settled admission %s failed', admission_id)
     finally:
@@ -496,6 +508,9 @@ async def deliver_response(adapter, event, session_key, response):
     (``BasePlatformAdapter.deliver_owner_reply``)."""
     from gateway.platforms.base import _thread_metadata_for_event, _mark_notify_metadata
     admission_id = getattr(event, '_authority_admission_id', None)
+    settled = _settled_reply.get()
+    if not admission_id and settled is not None and settled[0] is event:
+        admission_id = settled[1]
     if admission_id and not event.internal and callable(getattr(adapter, 'deliver_owner_reply', None)):
         from gateway.delivery_ledger import authority_answer_ref
         return await adapter.deliver_owner_reply(event, session_key, response, authority_answer_ref(admission_id))
