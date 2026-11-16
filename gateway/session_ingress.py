@@ -337,6 +337,10 @@ async def execute_admission(authority, ref, row):
     captured = {}
     result_token = execution_result.set(captured)
     token = executing_admission.set(True)
+    if 'native_text_v1' in row['payload'] and not event.internal:
+        # An owner message's turn: every reply it sends, streamed or final, is owed under this admission
+        # from the turn's start (gateway/run_inbound.py, the claim; delivery_ledger.authority_answer_ref).
+        event._authority_admission_id = row['admission_id']
     # This drain, not the handler's unwind, releases the turn's crash marker (see below).
     event._turn_marker_handoff = True
     handed = False

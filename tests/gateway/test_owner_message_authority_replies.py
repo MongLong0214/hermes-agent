@@ -172,3 +172,50 @@ async def test_an_authority_reply_past_its_retry_bound_is_parked_until_an_explic
     await start()
     [sent] = adapter.sent  # once, marked as a possible duplicate, as every reactivated send is
     assert sent.endswith('\n\nanswer') and _components() == [('text', 'delivered')]
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_authority_reply_uploads_each_attachment_as_the_bytes_its_own_check_approved(
+        monkeypatch, tmp_path):
+    """The reply streamed inside the FIFO turn (``_hmwa_deliver_turn_response`` with ``already_sent``) is owed
+    under the admission from the turn's start, so its attachments go through the validated-snapshot sender."""
+    from types import SimpleNamespace
+
+    from gateway.session_results import execution_result
+
+    allowed = tmp_path / 'allowed'
+    allowed.mkdir()
+    first, second, secret = allowed / 'first.pdf', allowed / 'second.pdf', tmp_path / 'secret.pdf'
+    first.write_bytes(b'FIRST')
+    second.write_bytes(b'SECOND')
+    secret.write_bytes(b'FORBIDDEN')
+    _media_policy(monkeypatch, strict=True, allow=allowed)
+    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'fixture-user')
+    runner, adapter, authority = await _process(monkeypatch, 'first', [])
+    reply = f'answer\nMEDIA:{first}\nMEDIA:{second}'
+
+    async def streamed_turn(event, source, quick_key, run_generation):
+        result = {'final_response': reply, 'messages': [], 'already_sent': True}  # the stream showed the text
+        execution_result.get()['result'] = result
+        return await runner._hmwa_deliver_turn_response(
+            event, source, SimpleNamespace(session_id='unused'), quick_key, run_generation, result, [], reply, '',
+            False)
+    monkeypatch.setattr(runner, '_handle_message_with_agent', streamed_turn)
+    held, resume, uploads = asyncio.Event(), asyncio.Event(), []
+
+    async def document(*, chat_id, file_path, **kwargs):
+        if Path(file_path).read_bytes() == b'FIRST':
+            held.set()
+            await resume.wait()
+        uploads.append(Path(file_path).read_bytes())
+        return SendResult(success=True, message_id='doc')
+    monkeypatch.setattr(adapter, 'send_document', document)
+    source = adapter.build_source(chat_id='owner-chat', chat_type='dm', user_id='fixture-user')
+    await adapter.handle_message(MessageEvent(text=_TEXT, source=source, message_id='m1'))
+    await asyncio.wait_for(held.wait(), 10)
+    second.unlink()
+    second.symlink_to(secret)
+    resume.set()
+    await _wait_for(lambda: not adapter._background_tasks and _statuses(authority).get(_TEXT) == 'terminal', 15)
+    assert uploads == [b'FIRST']
+    assert _components() == [('text', 'delivered'), ('media', 'delivered'), ('media', 'blocked')]

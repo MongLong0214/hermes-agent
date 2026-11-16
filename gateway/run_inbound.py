@@ -1501,7 +1501,7 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         # _allocate_inbound_run), or under a chained follow-up's when the turn ends on one (run_turn.py,
         # _adopt_queued_terminal). Both are fixed here, before the turn's hooks, its execution and any
         # error reply, so every reply of this run (an error notice too) is owed under this run.
-        from gateway.delivery_ledger import inbound_answer_ref
+        from gateway.delivery_ledger import authority_answer_ref, inbound_answer_ref
         event._inbound_row_id = getattr(_settled_event, "_inbound_record_id", None)
         event._inbound_row_absorbed = list(getattr(_settled_event, "_inbound_carried", ()))
         # A rewritten event (a pre-dispatch hook) has none of these private attributes, so they are
@@ -1509,6 +1509,13 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayInboundTranscriptionM
         event._inbound_run = getattr(_settled_event, "_inbound_run", 0)
         event._inbound_answer_ref = event._inbound_row_ref = (
             inbound_answer_ref(event._inbound_row_id, event._inbound_run) if event._inbound_row_id else None)
+        _admission = getattr(event, "_authority_admission_id", None) or getattr(
+            _incoming, "_authority_admission_id", None)
+        if event._inbound_answer_ref is None and _admission and not is_internal:
+            # A session authority's FIFO turn of an owner message (gateway/session_ingress.py,
+            # execute_admission): owed under its admission, which the FIFO executes once, from here on, so
+            # a reply it streams or sends from inside the turn is owed and validated like its final.
+            event._inbound_answer_ref = authority_answer_ref(_admission)
         event._inbound_reply_kind = None  # the run's answer unless the turn says its reply is a notice
         event._inbound_answer_stored = False  # set by the turn once its run has produced its answer
 

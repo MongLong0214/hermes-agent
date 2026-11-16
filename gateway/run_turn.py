@@ -180,7 +180,11 @@ def _inbound_row_metadata(event: Any) -> dict:
     else:
         recovery_id, absorbed = getattr(event, "_inbound_record_id", None), getattr(event, "_inbound_carried", ())
     if not (isinstance(recovery_id, str) and recovery_id):
-        return {}
+        # A session authority's FIFO turn names the admission its reply is owed under instead: a later start
+        # owes a reply it left from this row (gateway/run_startup.py, _owe_authority_crash_left_reply).
+        from gateway.delivery_ledger import is_authority_answer_ref
+        ref = getattr(event, "_inbound_answer_ref", None)
+        return {"authority_answer_ref": ref} if is_authority_answer_ref(ref) else {}
     absorbed = [rid for rid in absorbed or () if isinstance(rid, str) and rid and rid != recovery_id]
     run = getattr(event, "_inbound_run", 0)  # fixed before admission (run_startup.py, _allocate_inbound_run)
     return {"inbound_recovery_id": recovery_id, **({"inbound_absorbed_ids": absorbed} if absorbed else {}),
@@ -218,9 +222,12 @@ def _owes_tracked_reply(adapter: Any, answer_ref: Optional[str]) -> bool:
 def _inbound_answer_ref_of(row_metadata: Any) -> Optional[str]:
     """The ledger reference of the answer to the row's message, this run of it (delivery_ledger.
     inbound_answer_ref), or None when the row names no record."""
-    from gateway.delivery_ledger import inbound_answer_ref
+    from gateway.delivery_ledger import inbound_answer_ref, is_authority_answer_ref
     recovery_id = (row_metadata or {}).get("inbound_recovery_id")
-    return inbound_answer_ref(recovery_id, row_metadata.get("inbound_run", 0)) if recovery_id else None
+    if not recovery_id:
+        ref = (row_metadata or {}).get("authority_answer_ref")
+        return ref if is_authority_answer_ref(ref) else None
+    return inbound_answer_ref(recovery_id, row_metadata.get("inbound_run", 0))
 
 
 class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):

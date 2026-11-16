@@ -3873,14 +3873,13 @@ def _media_policy(monkeypatch, *, strict, trust_recent=False, allow=None):
         monkeypatch.delenv("HERMES_MEDIA_ALLOW_DIRS", raising=False)
     else:
         monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(allow))
-    # Under a HERMES_HOME override (the ingress fixture sets one) this tree's policy readers take the routed
-    # profile's own config.yaml instead of the environment, so the same policy is written there too.
-    from hermes_constants import get_hermes_home_override
-    if get_hermes_home_override():
-        from hermes_cli.config import save_config
-        save_config({"gateway": {"strict": bool(strict), "trust_recent_files": bool(trust_recent),
-                                 "media_delivery_allow_dirs": [] if allow is None else [str(allow)]}},
-                    strip_defaults=False, merge_existing=True)
+    # Under a HERMES_HOME override (the ingress fixture sets one, and so does a session authority turn's
+    # execution scope) this tree's policy readers take the routed profile's own config.yaml instead of the
+    # environment, so the same policy is written there too, as the gateway's config bridge has it.
+    from hermes_cli.config import save_config
+    save_config({"gateway": {"strict": bool(strict), "trust_recent_files": bool(trust_recent),
+                             "media_delivery_allow_dirs": [] if allow is None else [str(allow)]}},
+                strip_defaults=False, merge_existing=True)
 
 
 def _owner_turn_in_lane(ingress, send, monkeypatch, lane, attachment):
