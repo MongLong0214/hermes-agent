@@ -19,6 +19,11 @@ from tests.gateway.test_owner_message_authority_handoff import _process
 from tests.gateway.test_shared_busy_receive_loop import _statuses, _wait_for
 
 
+def _holds():
+    with ledger._transaction() as conn:
+        return [row[0] for row in conn.execute('SELECT obligation_id FROM authority_reply_holds')]
+
+
 @pytest.mark.asyncio
 async def test_retention_keeps_evidence_until_the_owed_authority_record_is_gone(monkeypatch):
     monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'fixture-user')
@@ -45,6 +50,7 @@ async def test_retention_keeps_evidence_until_the_owed_authority_record_is_gone(
         before = conn.execute('SELECT obligation_id,kind,state,payload FROM delivery_components').fetchall()
     print('BEFORE CRASH:', before)
     assert all(row[2] == 'delivered' for row in before)
+    assert _holds() == [before[0][0]]  # the owed row exists, so its reply's hold does
     tasks = list(adapter._background_tasks)
     for task in tasks:
         task.cancel()
@@ -67,11 +73,12 @@ async def test_retention_keeps_evidence_until_the_owed_authority_record_is_gone(
     print('FIRST SENDS:', adapter.sent, 'SECOND SENDS:', adapter2.sent)
     assert adapter2.sent == []
     assert authority_replies.records(authority2.db) == []  # found delivered, its row is released
+    assert _holds() == []  # and only after it, the hold
 
 
-@pytest.mark.asyncio
-async def test_reconnect_while_ledger_fallback_is_uploading(monkeypatch, tmp_path):
-    import sqlite3
+async def _owed_attachment_of_a_dead_incarnation(monkeypatch, tmp_path):
+    """A reply with one undelivered attachment, owed by a first incarnation that is gone; ``(runner, adapter)`` of
+    a second one that recovers it."""
     from gateway.platforms.base import SendResult
     from tests.gateway.test_owner_message_authority_replies import _answering
     from tests.gateway.test_owner_message_during_canonical_peer_turn import _media_policy
@@ -95,6 +102,15 @@ async def test_reconnect_while_ledger_fallback_is_uploading(monkeypatch, tmp_pat
 
     runner2, adapter2, authority2 = await _process(monkeypatch, 'second', [])
     runner2._running = True
+    return runner2, adapter2
+
+
+@pytest.mark.asyncio
+async def test_reconnect_while_ledger_fallback_is_uploading(monkeypatch, tmp_path):
+    import sqlite3
+    from gateway.platforms.base import SendResult
+
+    runner2, adapter2 = await _owed_attachment_of_a_dead_incarnation(monkeypatch, tmp_path)
     real_records = authority_replies.records
     call_count = [0]
 
@@ -123,4 +139,40 @@ async def test_reconnect_while_ledger_fallback_is_uploading(monkeypatch, tmp_pat
         release.set()
         await recovery
     print('FALLBACK RECOVERY UPLOADS:', uploads)
+    assert uploads == [b'REPORT']
+
+
+@pytest.mark.asyncio
+async def test_two_recoveries_that_read_the_same_dead_claim_take_it_once(monkeypatch, tmp_path):
+    """Both recoveries read the components' dead claim before either takes it (the ledger fallback of each, the
+    rows unreadable): the compare-and-set on that claim has exactly one winner, so the file goes once."""
+    import threading
+    from gateway.platforms.base import SendResult
+
+    runner2, adapter2 = await _owed_attachment_of_a_dead_incarnation(monkeypatch, tmp_path)
+
+    def unreadable(db):
+        raise OSError('authority store unreadable')
+    monkeypatch.setattr(authority_replies, 'records', unreadable)
+    both_read = threading.Barrier(2, timeout=10)
+    real_owners = ledger.authority_component_owners
+    reads = [0]
+
+    def read_together(obligation_id):
+        owners = real_owners(obligation_id)
+        reads[0] += 1
+        if reads[0] <= 2:
+            both_read.wait()
+        return owners
+    monkeypatch.setattr(ledger, 'authority_component_owners', read_together)
+    uploads = []
+
+    async def upload(*, file_path, **kwargs):
+        from pathlib import Path
+        uploads.append(Path(file_path).read_bytes())
+        return SendResult(success=True, message_id='doc')
+    monkeypatch.setattr(adapter2, 'send_document', upload)
+    await asyncio.gather(runner2._resume_authority_replies(), runner2._resume_authority_replies())
+    print('TWO RECOVERIES UPLOADS:', uploads, 'READS:', reads[0])
+    assert reads[0] >= 2
     assert uploads == [b'REPORT']

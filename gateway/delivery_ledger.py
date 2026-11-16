@@ -362,22 +362,24 @@ def authority_reply_target(answer_ref: str, session_key: str, source: Any, *,
             "transport_profile": transport_profile, "owner": owner}
 
 
-def adopt_authority_components(obligation_id: str, owner: str, *, expected: Any = ...) -> int:
-    """Claim the stored components of the reply under *obligation_id* for *owner*: all of them, or (with
-    *expected*) only while their current claim is exactly that one. Returns how many changed."""
+def claim_authority_components(obligation_id: str, owner: str, expected: set) -> bool:
+    """Compare-and-set the claim of the reply under *obligation_id*: in ONE statement, every stored component
+    becomes *owner*'s only while every claim any of them carries is one of *expected* (the claims read, and
+    found dead, by ``authority_component_owners``). True when this call took them; False when a component
+    carries another claim now (a concurrent recovery took it first, or a live send stored it) or none is
+    stored, and then nothing changed."""
+    import json as _json
     with _DB_LOCK, _transaction() as conn:
-        if expected is ...:
-            cursor = conn.execute(
-                """UPDATE delivery_components SET payload=json_set(payload, '$.authority_reply.owner', ?)
-                   WHERE obligation_id=? AND json_extract(payload, '$.authority_reply') IS NOT NULL""",
-                (owner, obligation_id))
-        else:
-            cursor = conn.execute(
-                """UPDATE delivery_components SET payload=json_set(payload, '$.authority_reply.owner', ?)
-                   WHERE obligation_id=? AND json_extract(payload, '$.authority_reply') IS NOT NULL
-                     AND json_extract(payload, '$.authority_reply.owner') IS ?""",
-                (owner, obligation_id, expected))
-        return cursor.rowcount
+        cursor = conn.execute(
+            """UPDATE delivery_components SET payload=json_set(payload, '$.authority_reply.owner', ?)
+               WHERE obligation_id=? AND json_extract(payload, '$.authority_reply') IS NOT NULL
+                 AND NOT EXISTS (
+                   SELECT 1 FROM delivery_components other
+                   WHERE other.obligation_id=? AND json_extract(other.payload, '$.authority_reply') IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM json_each(?) read
+                                     WHERE read.value IS json_extract(other.payload, '$.authority_reply.owner')))""",
+            (owner, obligation_id, obligation_id, _json.dumps(sorted(expected, key=str))))
+        return cursor.rowcount > 0
 
 
 def owed_authority_replies() -> List[Dict[str, Any]]:
