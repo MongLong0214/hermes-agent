@@ -335,7 +335,7 @@ def test_identity_get_default_profile_http_mirror(ingress, send):
     asyncio.run(exercise())
 
 
-@pytest.mark.macos_only
+@pytest.mark.platforms("macos")  # v0.23.5 replaced macos_only
 def test_identity_start_token_equals_acp_native_peercred_for_same_pid(ingress, send):
     """ACP's readProcessStartToken uses its Node addon on the Python server PID."""
     acp_module = os.getenv("ACP_PROCESS_ARGV_MODULE")
