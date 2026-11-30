@@ -308,6 +308,10 @@ def request_elicitation_consent(message: str, description: str, *,
     once/deny. With it, the session and always choices are offered and recorded under
     that approval key; the caller checks ``tools.approval.is_approved`` before asking."""
     from tools import approval as _a
+    if _ctx.is_peer_turn() or _ctx.is_relayed_owner_turn():
+        # A canonical peer turn, or an owner turn run from a relayed instruction, asks nobody: no prompt
+        # reaches the owner, and the request is declined outright.
+        return "decline"
     try:
         session_key = _ctx.get_current_session_key()
     except Exception as exc:  # pragma: no cover -- defensive
