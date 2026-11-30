@@ -340,6 +340,13 @@ class SQLiteStore:
         """Open the store now, so an unopenable store raises its typed error here instead of on the first verb."""
         self.holder()
 
+    @property
+    def opened_file_identity(self) -> Optional[tuple[int, int]]:
+        """``(st_dev, st_ino)`` of the file this handle's holder opened (None where the filesystem reports no
+        inode). Compare it with the path's identity to prove a binding still names the opened file; pass it
+        to the ``state_meta`` once-only writes as ``file_identity`` to have them refuse any other file."""
+        return self.holder()._db_file_identity
+
     def serves_same_store(self, other: object) -> bool:
         """Whether ``other`` reads and writes through this handle's holder: the same file and generation."""
         return isinstance(other, SQLiteStore) and self.holder() is other.holder()

@@ -16,12 +16,15 @@ from ..core.conventions import RowVisibility
 from ..core.errors import PersistenceError
 from ..core.identity import JsonValue, MessageId, SessionId
 
+PEER_ROW_LEDGER_PREFIX = "canonical-peer-row:v1:"
+
 __all__ = [
     "CONTENT_JSON_PREFIX",
     "CONTENT_REFUSED_DISPLAY_KIND",
     "CONTENT_REFUSED_METADATA_KEY",
     "CONTENT_REFUSED_NOTICE",
     "DB_PERSISTED_MARKER_KEY",
+    "PEER_ROW_LEDGER_PREFIX",
     "QUEUED_PROMPT_METADATA_KEY",
     "AnchoredView",
     "AnchoredWindow",
@@ -1064,6 +1067,29 @@ class MessageRepository(Protocol):
 
     def active_watermark(self, session_id: SessionId) -> Watermark:
         """The newest active row id, ``Watermark(None)`` when the session has no active row."""
+        ...
+
+    def open_user_tail(self, session_id: SessionId) -> tuple[TranscriptRow, ...]:
+        """The active rows after the newest active ``assistant`` or ``tool`` row, oldest first, bookkeeping
+        roles aside: the part of the conversation nobody has answered yet. Whatever the session's length, the
+        boundary is found by one indexed read; the caller judges the rows (deliveries, notices, a principal's
+        message)."""
+        ...
+
+    def admit_peer_row(self, message_id: MessageId, record: str) -> bool:
+        """Record *record* as the admission of the stored row *message_id*, once: True when this call wrote
+        it, False when the row was already admitted (the first record stands). Refused with
+        ``SessionRowMissing``-style ``NotFound`` when no such row exists. The ledger is the
+        ``canonical-peer-row:v1:<message id>`` keys of ``state_meta``, as the previous build kept them, so
+        a converted store's admissions carry over unchanged."""
+        ...
+
+    def admitted_peer_row(self, message_id: MessageId) -> Optional[str]:
+        """The admission record of *message_id*, or ``None`` when the row was never admitted."""
+        ...
+
+    def admitted_peer_rows(self, session_id: SessionId) -> Mapping[MessageId, str]:
+        """Every admitted row of the session with its record, by row id."""
         ...
 
     def count_all(self) -> int:

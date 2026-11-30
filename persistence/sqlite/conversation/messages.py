@@ -8,9 +8,10 @@ from typing import Any, ContextManager, Iterator, Mapping, Optional, Sequence
 
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence import (
-    CooldownRestoreRefused, PersistenceError, RewindRefused, RowVisibility, SessionRowMissing,
+    CooldownRestoreRefused, NotFound, PersistenceError, RewindRefused, RowVisibility, SessionRowMissing,
 )
 from persistence.conversation.messages import (
+    PEER_ROW_LEDGER_PREFIX,
     AnchoredView, AnchoredWindow, BatchAppendProgress, BatchAppendResult, CompactionResult, CompressionCooldown, ConversationMessage,
     ConversationPeer, ConversationRequest, ConversationRevision, CooldownSnapshot, DelegationDelivery,
     HeldCoverage, HeldMessage, MarkerPurgeReport, MessageRecord, MessageStorageState, NewMessage, PagedMessage, PromptPage,
@@ -512,6 +513,43 @@ class SQLiteMessageRepository:
         with _refusals(holder, session_id):
             last = get_active_message_watermark(holder, session_id)
         return Watermark(MessageId(last) if last else None)
+
+    def open_user_tail(self, session_id: SessionId) -> tuple[TranscriptRow, ...]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            boundary = holder._read_one(
+                "SELECT MAX(id) FROM messages INDEXED BY idx_messages_session_id WHERE session_id = ? AND active = 1 "
+                "AND role IN ('assistant', 'tool')", (session_id,))[0]
+            rows = get_messages(holder, session_id, after_id=int(boundary) if boundary is not None else None)
+        return tuple(_transcript_row(row) for row in rows if row.get("role") not in ("session_meta", "system"))
+
+    def admit_peer_row(self, message_id: MessageId, record: str) -> bool:
+        holder = self._store.holder()
+        key = f"{PEER_ROW_LEDGER_PREFIX}{int(message_id)}"
+
+        def write(conn) -> bool:
+            if conn.execute("SELECT 1 FROM messages WHERE id = ?", (int(message_id),)).fetchone() is None:
+                raise NotFound("message", str(message_id))
+            return conn.execute("INSERT INTO state_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+                                (key, str(record))).rowcount == 1
+
+        with _refusals(holder):
+            return holder._execute_write(write)
+
+    def admitted_peer_row(self, message_id: MessageId) -> Optional[str]:
+        holder = self._store.holder()
+        with _refusals(holder):
+            row = holder._read_one("SELECT value FROM state_meta WHERE key = ?",
+                                   (f"{PEER_ROW_LEDGER_PREFIX}{int(message_id)}",))
+        return None if row is None else str(row[0])
+
+    def admitted_peer_rows(self, session_id: SessionId) -> Mapping[MessageId, str]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            rows = holder._read_all(
+                "SELECT m.id, s.value FROM messages m JOIN state_meta s ON s.key = ? || m.id "
+                "WHERE m.session_id = ? ORDER BY m.id", (PEER_ROW_LEDGER_PREFIX, session_id))
+        return {MessageId(int(row[0])): str(row[1]) for row in rows}
 
     def count_all(self) -> int:
         holder = self._store.holder()

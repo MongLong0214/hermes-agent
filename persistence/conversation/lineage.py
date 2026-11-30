@@ -13,10 +13,31 @@ from .messages import ConversationMessage, NewMessage, RowStamp
 from .sessions import SessionRecord
 
 __all__ = [
+    "TARGET_BIND_LINEAGE_ROOT_DIGEST_DOMAIN",
+    "TARGET_BIND_MAX_LINEAGE_DEPTH",
     "CompressionChild",
     "LineageAdoption",
     "LineageRepository",
+    "TargetBindLineageError",
+    "target_bind_root_digest",
 ]
+
+# The target-bind receipts' commitment to a session's lineage root (production hermes_state_target_bind):
+# a verifier compares digests without learning the private root id.
+TARGET_BIND_LINEAGE_ROOT_DIGEST_DOMAIN = b"hermes.target-bind:lineage-root\0"
+TARGET_BIND_MAX_LINEAGE_DEPTH = 100
+
+
+class TargetBindLineageError(ValueError):
+    """The session's parent chain does not resolve to one durable root: a session the store does not hold,
+    a malformed parent id, a cycle, or a chain deeper than ``TARGET_BIND_MAX_LINEAGE_DEPTH``."""
+
+
+def target_bind_root_digest(root_id: str) -> str:
+    """``sha256:<hex>`` of the domain-separated root id."""
+    import hashlib
+
+    return "sha256:" + hashlib.sha256(TARGET_BIND_LINEAGE_ROOT_DIGEST_DOMAIN + root_id.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +127,17 @@ class LineageRepository(Protocol):
 
     def conversation_root(self, session_id: SessionId) -> SessionId:
         """The root of the session's whole parent chain across every edge kind; the input when it has no recorded parent."""
+        ...
+
+    def target_bind_root(self, session_id: SessionId) -> SessionId:
+        """The durable root of the session's ``parent_session_id`` chain, read in one snapshot, as target-bind
+        receipts commit to it. Unlike ``conversation_root`` it never answers for a chain it cannot resolve:
+        ``TargetBindLineageError`` for a missing session, a malformed parent id, a cycle, or a chain deeper
+        than ``TARGET_BIND_MAX_LINEAGE_DEPTH``."""
+        ...
+
+    def target_bind_root_digest(self, session_id: SessionId) -> str:
+        """:func:`target_bind_root_digest` of :meth:`target_bind_root`; the same refusals."""
         ...
 
     def tool_rotation_root(self, session_id: SessionId) -> SessionId:

@@ -7,11 +7,13 @@ import sqlite3
 from typing import Mapping, Optional, Sequence
 
 from persistence import CompressionPublishRefused, Conflict, MessageId, SessionId
-from persistence.conversation.lineage import CompressionChild
+from persistence.conversation.lineage import (
+    TARGET_BIND_MAX_LINEAGE_DEPTH, CompressionChild, TargetBindLineageError, target_bind_root_digest,
+)
 from persistence.conversation.messages import ConversationMessage, NewMessage, RowStamp
 from persistence.conversation.sessions import SessionRecord
 
-from .._backend import SQLiteStore, register_repository
+from .._backend import SQLiteStore, register_repository, translated
 from ._store.compression import (
     finalize_orphaned_compression_sessions, get_compression_chain, get_compression_fallback_streak,
     get_compression_ineffective_count, get_compression_lineage, get_compression_overload_streak,
@@ -132,6 +134,28 @@ class SQLiteLineageRepository:
         holder = self._store.holder()
         with refusals(holder, session_id):
             return SessionId(get_conversation_root(holder, session_id))
+
+    def target_bind_root(self, session_id: SessionId) -> SessionId:
+        holder = self._store.holder()
+        with translated(), holder._read_ctx() as conn:
+            current, seen = str(session_id), set()
+            for _ in range(TARGET_BIND_MAX_LINEAGE_DEPTH):
+                if current in seen:
+                    raise TargetBindLineageError("target bind lineage is cyclic")
+                seen.add(current)
+                row = conn.execute("SELECT id, parent_session_id FROM sessions WHERE id = ?", (current,)).fetchone()
+                if row is None:
+                    raise TargetBindLineageError("target bind session is unavailable")
+                parent = row["parent_session_id"]
+                if parent is None:
+                    return SessionId(str(row["id"]))
+                if not isinstance(parent, str) or not parent:
+                    raise TargetBindLineageError("target bind lineage is invalid")
+                current = parent
+        raise TargetBindLineageError("target bind lineage is ambiguous")
+
+    def target_bind_root_digest(self, session_id: SessionId) -> str:
+        return target_bind_root_digest(self.target_bind_root(session_id))
 
     def tool_rotation_root(self, session_id: SessionId) -> SessionId:
         holder = self._store.holder()
