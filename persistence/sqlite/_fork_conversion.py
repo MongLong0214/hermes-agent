@@ -22,15 +22,27 @@ store open:
    present, this build's settled lineage, and every copied table's rows equal to the source's. The
    session lineage (ids, ``parent_session_id`` chains, per-session message counts) and the authority
    tables are compared and reported by name.
-6. Swap: holding an exclusive lock on the original, after proving nothing committed to it since the
-   snapshot, the snapshot becomes the pre-conversion copy beside the store and the verified target
-   replaces ``state.db`` with one rename.
+6. Swap, in place: the original's exclusive SQLite lock is taken and kept from the final checks to
+   the end (``locking_mode=EXCLUSIVE``), so every other connection of every build, already open or
+   opened meanwhile, gets "database is locked" and writes nothing. Under it: nothing committed since
+   the snapshot, no other process holds the file, the snapshot becomes the pre-conversion copy beside
+   the store, and the verified target's pages are copied into the original by SQLite's backup API in
+   one write transaction. The file is never renamed or replaced, so no connection is left writing an
+   orphaned inode: once the lock is released, an older build's next statement reads the converted
+   store and its fences refuse the write.
 
 A failure before step 6 leaves the original byte-identical: it was only read. Step 6 first takes the
-original out of WAL mode (the journal-mode switch fails while any other connection is open, which is
-the exclusivity proof, and leaves no WAL sidecar to replay onto the new file); an abort after that
-switch puts WAL mode back, so the original is logically unchanged. The conversion record is the
-``state_meta`` key :data:`CONVERSION_META_KEY` on the converted store.
+original out of WAL mode (the switch fails while any other connection is open, which is the
+exclusivity proof); an abort before the page copy puts WAL mode back, so the original is logically
+unchanged. A kill during the page copy leaves a hot rollback journal: the next opener of any build
+rolls the original back (this build's conversion does it first, then starts over), so after any
+interruption the store is either the original or the verified converted store. The conversion record
+is the ``state_meta`` key :data:`CONVERSION_META_KEY` on the converted store.
+
+Size: a store larger than :data:`CONVERSION_MAX_BYTES` (main file plus WAL) is refused before
+anything is read, with the original as it was. Every long step renews the startup watchdog's lease
+while it makes progress (a SQLite progress handler, and the backup API's page callback), so a
+conversion within the bound is never killed for taking long.
 """
 
 from __future__ import annotations
@@ -62,9 +74,20 @@ logger = logging.getLogger("hermes_state")
 CONVERSION_META_KEY = "state_db_conversion:fork1030"
 STAGING_PREFIX = ".state.db.convert-"
 PRE_CONVERSION_INFIX = ".pre-1033-conversion-"
-# Room for the snapshot, the target (rows plus its rebuilt indexes) and slack, as multiples of the store.
-_FREE_SPACE_FACTOR = 3
+# Room for the snapshot (kept as the pre-conversion copy), the target (rows plus its rebuilt indexes) and the
+# in-place page copy's rollback journal (the original's overwritten pages), as multiples of the store.
+_FREE_SPACE_FACTOR = 4
 _SNAPSHOT_ATTEMPTS = 3
+# The largest store (main file plus WAL) this build converts: the size a conversion was measured to
+# finish at (tests/persistence_sqlite/fence/conversion_bound.py). An operator who accepts a longer first start
+# raises it with HERMES_STATE_CONVERSION_MAX_BYTES; nothing above it is read or changed.
+CONVERSION_MAX_BYTES = 8 * 2**30
+CONVERSION_MAX_BYTES_ENV = "HERMES_STATE_CONVERSION_MAX_BYTES"
+_PHASE = "state_db_fork_conversion"
+_LEASE_S = 900.0
+_RENEW_EVERY_S = 5.0
+_PROGRESS_OPS = 200_000
+_BACKUP_PAGES = 4096
 
 # Tables the session lineage and authority state live in, compared and reported by name. Every
 # copied table is compared; these are the ones B2 names.
@@ -85,6 +108,63 @@ _FTS_SHADOW_SUFFIXES = ("_data", "_idx", "_content", "_docsize", "_config")
 
 class ConversionError(RuntimeError):
     """The conversion stopped before the swap; the original store was not changed."""
+
+
+class StoreTooLargeToConvert(ConversionError):
+    """The store is above the supported conversion size; nothing was read or changed."""
+
+
+# ── Watchdog lease renewal while a step makes progress ──
+
+class _Renewal:
+    """Renews the startup watchdog's lease, at most every few seconds, from inside long statements."""
+
+    def __init__(self) -> None:
+        self._last = 0.0
+
+    def __call__(self, *_args) -> int:
+        import time
+
+        now = time.monotonic()
+        if now - self._last >= _RENEW_EVERY_S:
+            self._last = now
+            report_startup_progress(_LEASE_S, phase=_PHASE)
+        return 0  # a progress handler returning non-zero would abort the statement
+
+
+_renew = _Renewal()
+
+
+@contextlib.contextmanager
+def _renewing(conn) -> Iterator[None]:
+    """A SQLite progress handler on *conn* that renews the lease every few seconds of VM work: a
+    single long statement (the messages copy, integrity_check) keeps the lease alive while it runs."""
+    conn.set_progress_handler(_renew, _PROGRESS_OPS)
+    try:
+        yield
+    finally:
+        conn.set_progress_handler(None, _PROGRESS_OPS)
+
+
+def conversion_max_bytes() -> int:
+    raw = os.environ.get(CONVERSION_MAX_BYTES_ENV, "").strip()
+    try:
+        return int(raw) if raw else CONVERSION_MAX_BYTES
+    except ValueError:
+        return CONVERSION_MAX_BYTES
+
+
+def store_bytes(db_path: Path) -> int:
+    return sum(p.stat().st_size for p in (db_path, Path(f"{db_path}-wal")) if p.exists())
+
+
+def _require_supported_size(db_path: Path) -> None:
+    size, limit = store_bytes(db_path), conversion_max_bytes()
+    if size > limit:
+        raise StoreTooLargeToConvert(
+            f"{db_path} is {size} bytes, above the {limit} bytes this build converts from the previous build's "
+            "format; nothing was read or changed and the previous build can still open it. To convert it anyway "
+            f"(the first start takes longer), set {CONVERSION_MAX_BYTES_ENV} to at least {size} and start again.")
 
 
 @dataclass
@@ -177,7 +257,7 @@ def _require_space(db_path: Path) -> None:
     if free < _FREE_SPACE_FACTOR * size:
         raise ConversionError(
             f"not enough free disk space to convert {db_path}: {free} bytes free, "
-            f"{_FREE_SPACE_FACTOR * size} needed (snapshot + converted copy)")
+            f"{_FREE_SPACE_FACTOR * size} needed (snapshot, converted copy and the swap's rollback journal)")
 
 
 def _remove_stale_staging(home: Path) -> None:
@@ -220,7 +300,7 @@ def _snapshot(source: sqlite3.Connection, snapshot: Path) -> int:
         before = _data_version(source)
         dest = sqlite3.connect(str(snapshot))  # health: allow HX015 -- the private snapshot this conversion owns
         try:
-            source.backup(dest)
+            source.backup(dest, pages=_BACKUP_PAGES, progress=_renew)
             # A self-contained copy: it becomes the pre-conversion file beside the store, with no sidecar.
             dest.execute("PRAGMA journal_mode = DELETE")
         finally:
@@ -240,7 +320,8 @@ def _verify_snapshot(snapshot: Path) -> StoreLineage:
             raise ConversionError(
                 f"the copy does not decode as the fork's store ({lineage.lineage} lineage, "
                 f"stamp {lineage.stored}, fence generations {sorted(lineage.fence_literals)})")
-        check = conn.execute("PRAGMA integrity_check").fetchall()
+        with _renewing(conn):
+            check = conn.execute("PRAGMA integrity_check").fetchall()
         if check != [("ok",)]:
             raise ConversionError(f"the store fails integrity_check: {check[:3]}")
         return lineage
@@ -384,15 +465,13 @@ def _build_and_copy(target: Path, snapshot: Path, report: ConversionReport) -> N
         if not decode_store_lineage(conn.cursor()).settled:
             raise ConversionError("this build's fresh store did not come out at its own fenced stamp")
         conn.execute("PRAGMA foreign_keys = OFF")
-        with _attached(conn, snapshot):
+        with _attached(conn, snapshot), _renewing(conn):
             src_master, tgt_master = _master(conn, "src"), _master(conn, "main")
             tables = sorted(_data_tables(src_master))
             conn.execute("BEGIN IMMEDIATE")
             try:
                 suspended = _suspend_row_triggers(conn, tables)
                 for table in tables:
-                    # A long copy is I/O-bound: renew the startup watchdog's lease table by table.
-                    report_startup_progress(900.0, phase="state_db_fork_conversion")
                     _copy_table(conn, table, src_master, tgt_master, report)
                 _carry_sequences(conn)
                 for _name, sql in suspended:
@@ -447,6 +526,7 @@ def _verify_target(target: Path, snapshot: Path, home: Path, report: ConversionR
     from persistence.sqlite._state.dbfile import _connect_tracked_db
 
     conn = _connect_tracked_db(str(target), tracking_path=target, isolation_level=None)
+    conn.set_progress_handler(_renew, _PROGRESS_OPS)
     try:
         check = conn.execute("PRAGMA integrity_check").fetchall()
         if check != [("ok",)]:
@@ -514,9 +594,39 @@ def _journal_mode(conn, mode: Optional[str] = None) -> str:
     return str(conn.execute(sql).fetchone()[0]).lower()
 
 
+def _restore_wal(db_path: Path) -> None:
+    """Put back the WAL mode an aborted swap took the original out of (after its lock is released)."""
+    from persistence.sqlite._state.dbfile import _connect_tracked_db
+
+    with contextlib.suppress(sqlite3.Error):
+        conn = _connect_tracked_db(str(db_path), tracking_path=db_path, timeout=5.0, isolation_level=None)
+        try:
+            _journal_mode(conn, "WAL")
+        finally:
+            conn.close()
+
+
+def _holds_exclusive_lock(db_path: Path) -> bool:
+    """True when no other connection can read the file now: a fresh connection's read is refused."""
+    probe = sqlite3.connect(str(db_path), timeout=0.0)  # health: allow HX015 -- a read the held lock must refuse
+    try:
+        probe.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+    except sqlite3.OperationalError as exc:
+        return "locked" in str(exc).lower() or "busy" in str(exc).lower()
+    finally:
+        probe.close()
+    return False
+
+
 def _swap(db_path: Path, source: sqlite3.Connection, baseline: int, snapshot: Path, target: Path,
           lineage: StoreLineage, report: ConversionReport) -> None:
-    """Replace the original with the verified target while no other connection can reach it."""
+    """Copy the verified target into the original, in place, while no other connection can reach it.
+
+    From the final checks until the page copy has committed, *source* holds the file's exclusive lock
+    in ``locking_mode=EXCLUSIVE``: SQLite keeps it after the (empty) transaction that took it, and the
+    backup API writes through it. Every other connection, of any build, already open or opened in the
+    meantime, gets "database is locked" for the whole span, so nothing it writes can be acknowledged
+    and then lost; the swap is refused before any page is written unless that exclusivity is proven."""
     try:
         source.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as exc:
@@ -529,38 +639,92 @@ def _swap(db_path: Path, source: sqlite3.Connection, baseline: int, snapshot: Pa
     was_wal = _journal_mode(source) == "wal"
     if was_wal:
         try:
-            # The exclusivity proof: leaving WAL mode fails while any other connection is open. It
-            # also folds the WAL into the main file and removes it, so no -wal outlives its file.
+            # The first exclusivity proof: leaving WAL mode fails while any other connection is open.
             left = _journal_mode(source, "DELETE")
         except sqlite3.OperationalError as exc:
             raise ConversionError(f"another connection holds the store ({exc}); nothing was changed") from exc
         if left != "delete":
             raise ConversionError(f"the store stayed in {left} mode; nothing was changed")
-    swapped = False
+    copied = False
     try:
-        source.execute("BEGIN EXCLUSIVE")
+        source.execute("PRAGMA locking_mode = EXCLUSIVE")
+        try:
+            source.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as exc:
+            raise ConversionError(f"another connection holds the store ({exc}); nothing was changed") from exc
         try:
             if _data_version(source) != baseline:
                 raise ConversionError("the store changed while the swap prepared; it was left as it was")
             refuse_foreign_holders(db_path, lineage)
-            for suffix in ("-wal", "-shm"):
-                # Rollback mode under an exclusive lock: no connection can be using a WAL sidecar.
-                Path(f"{db_path}{suffix}").unlink(missing_ok=True)
-            stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
-            pre_copy = db_path.with_name(f"{db_path.name}{PRE_CONVERSION_INFIX}{stamp}")
-            os.replace(snapshot, pre_copy)
-            os.replace(target, db_path)
-            swapped = True
-            _fsync_dir(db_path.parent)
-            report.pre_conversion_copy = str(pre_copy)
-        finally:
-            with contextlib.suppress(sqlite3.Error):
-                source.execute("ROLLBACK")
+        except BaseException:
+            source.execute("ROLLBACK")
+            raise
+        source.execute("COMMIT")  # the exclusive lock outlives the transaction in exclusive locking mode
+        if not _holds_exclusive_lock(db_path):
+            raise ConversionError("the store's exclusive lock could not be proven; it was left as it was")
+        stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
+        pre_copy = db_path.with_name(f"{db_path.name}{PRE_CONVERSION_INFIX}{stamp}")
+        os.replace(snapshot, pre_copy)
+        _fsync_dir(db_path.parent)
+        report.pre_conversion_copy = str(pre_copy)
+        _copy_into(target, source)
+        copied = True
+        if not decode_store_lineage(source.cursor()).settled:
+            # Still under the lock: put the original's pages back from the copy that keeps them.
+            _copy_into(pre_copy, source)
+            raise ConversionError("the store did not read back as the converted store; the original was put back")
     except BaseException:
-        if was_wal and not swapped:
-            with contextlib.suppress(sqlite3.Error):
-                _journal_mode(source, "WAL")
+        if not copied:
+            if report.pre_conversion_copy:
+                with contextlib.suppress(OSError):
+                    os.replace(report.pre_conversion_copy, snapshot)  # the original never changed: no copy beside it
+                report.pre_conversion_copy = None
+            # Locks go with the connection; WAL mode comes back on a fresh one.
+            source.close()
+            if was_wal:
+                _restore_wal(db_path)
         raise
+
+
+def _copy_into(source_file: Path, destination: sqlite3.Connection) -> None:
+    """Every page of *source_file* into *destination*'s database, as one write transaction (a kill
+    part-way leaves a hot journal that rolls the destination back on its next open)."""
+    reader = sqlite3.connect(f"{source_file.resolve().as_uri()}?mode=ro", uri=True)  # health: allow HX015 -- a private verified file
+    try:
+        reader.backup(destination, pages=_BACKUP_PAGES, progress=_renew)
+    finally:
+        reader.close()
+
+
+def _settle_hot_journal(db_path: Path) -> None:
+    """Roll back a hot rollback journal an interrupted swap (or any crashed writer) left beside the store.
+
+    That is SQLite's own recovery, which the next opener of any build performs: the file returns to its
+    last committed state, the original's when a page copy was cut short. A journal some live writer
+    still owns is not hot; the conversion then refuses on the holder scan."""
+    from persistence.sqlite._state.dbfile import _connect_tracked_db
+
+    journal = Path(f"{db_path}-journal")
+    if not journal.exists():
+        return
+    conn = _connect_tracked_db(str(db_path), tracking_path=db_path, timeout=5.0, isolation_level=None)
+    try:
+        conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()  # a hot journal is rolled back here
+        if journal.exists():
+            # Still there: either a live writer's (it holds the reserved lock) or not hot, as when a page
+            # copy was cut short before any page reached the file (SQLite writes the journal's magic
+            # only once it syncs it ahead of the first page). The latter is left over and inert.
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                raise ConversionError(f"{db_path} has a rollback journal another writer still owns ({exc}); "
+                                      "nothing was changed") from exc
+            try:
+                journal.unlink(missing_ok=True)  # what SQLite does at its next commit in this journal mode
+            finally:
+                conn.execute("ROLLBACK")
+    finally:
+        conn.close()
 
 
 # ── Entry point ──
@@ -570,8 +734,9 @@ def convert_fork_store(db_path) -> ConversionReport:
 
     Returns the report; ``converted`` is False when a sibling converted it first. Raises
     IncompatibleSchemaError for a store that is not the fork's exact shape,
-    ForwardSchemaMigrationAdmissionError while a gateway or another process holds it, and
-    ConversionError for a conversion that stopped before the swap. On any raise the original is unchanged."""
+    ForwardSchemaMigrationAdmissionError while a gateway or another process holds it,
+    StoreTooLargeToConvert above the supported size, and ConversionError for a conversion that stopped
+    before the swap. On any raise the original is unchanged."""
     db_path = Path(db_path)
     report = ConversionReport(db_path=str(db_path), converted=False)
     lineage = probe_store_lineage(db_path)
@@ -582,7 +747,11 @@ def convert_fork_store(db_path) -> ConversionReport:
             cause=SCHEMA_CAUSE_FENCE_GENERATION_MISMATCH, expected_generation=STORED_SCHEMA_VERSION,
             actual_generation=lineage.stored,
             detail=f"{lineage.lineage} lineage at schema_version {lineage.stored} is not the fork's 1030 store")
+    _require_supported_size(db_path)
     with migration_admission(db_path, lineage):
+        refuse_foreign_holders(db_path, lineage)
+        # A page copy an earlier conversion was killed in rolls back to the original here.
+        _settle_hot_journal(db_path)
         lineage = probe_store_lineage(db_path)  # re-read under the reservation: a sibling may be done
         if lineage.settled:
             return report
@@ -590,10 +759,6 @@ def convert_fork_store(db_path) -> ConversionReport:
             raise IncompatibleSchemaError(
                 cause=SCHEMA_CAUSE_FENCE_GENERATION_MISMATCH, expected_generation=STORED_SCHEMA_VERSION,
                 actual_generation=lineage.stored, detail="the store changed shape before its conversion")
-        if Path(f"{db_path}-journal").exists():
-            raise ConversionError(f"{db_path} has a hot rollback journal; open it once with the build that "
-                                  "wrote it, stop that build, and retry")
-        refuse_foreign_holders(db_path, lineage)
         _require_space(db_path)
         _remove_stale_staging(db_path.parent)
         staging = db_path.parent / f"{STAGING_PREFIX}{os.getpid()}-{secrets.token_hex(4)}"
@@ -601,13 +766,11 @@ def convert_fork_store(db_path) -> ConversionReport:
         source = _open_source(db_path)
         try:
             snapshot, target = staging / "source.db", staging / "state.db"
-            report_startup_progress(900.0, phase="state_db_fork_conversion")
+            report_startup_progress(_LEASE_S, phase=_PHASE)
             baseline = _snapshot(source, snapshot)
-            report_startup_progress(900.0, phase="state_db_fork_conversion")
             _verify_snapshot(snapshot)
             report.source_stamp = FORK_STORED_SCHEMA_VERSION
             _build_and_copy(target, snapshot, report)
-            report_startup_progress(900.0, phase="state_db_fork_conversion")
             _verify_target(target, snapshot, db_path.parent, report)
             report.target_stamp = STORED_SCHEMA_VERSION
             _write_record(target, report)
@@ -623,6 +786,6 @@ def convert_fork_store(db_path) -> ConversionReport:
 
 
 __all__ = [
-    "AUTHORITY_TABLES", "CONVERSION_META_KEY", "ConversionError", "ConversionReport",
-    "ForwardSchemaMigrationAdmissionError", "convert_fork_store",
+    "AUTHORITY_TABLES", "CONVERSION_MAX_BYTES", "CONVERSION_META_KEY", "ConversionError", "ConversionReport",
+    "ForwardSchemaMigrationAdmissionError", "StoreTooLargeToConvert", "convert_fork_store",
 ]

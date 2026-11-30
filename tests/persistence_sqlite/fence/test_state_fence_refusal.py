@@ -82,7 +82,7 @@ def test_repair_reports_a_refused_store_and_attempts_nothing(tmp_path, monkeypat
     assert "schema_incompatible: " in report["error"] and "No repair was attempted" in report["error"]
 
 
-@pytest.mark.parametrize("opener", ["store_read_only", "browse_reconcile"])
+@pytest.mark.parametrize("opener", ["store_writer", "store_read_only", "browse_reconcile"])
 def test_readers_refuse_the_previous_builds_store_unconverted(tmp_path, monkeypatch, opener):
     hermes_home = isolate_home(tmp_path, monkeypatch)
     db = build_store(hermes_home / "state.db", "fork1030")
@@ -94,7 +94,7 @@ def test_readers_refuse_the_previous_builds_store_unconverted(tmp_path, monkeypa
     assert file_fingerprint(db) == before
     assert type(refused.value).__name__ == "IncompatibleSchemaError"
     assert refused.value.cause == "FENCE_GENERATION_MISMATCH" and refused.value.actual_generation == 1030
-    assert "only a writable open of this build converts it" in str(refused.value)
+    assert "this version's gateway converts it when it starts" in str(refused.value)
 
 
 @pytest.mark.parametrize("repair", sorted(REPORTING_REPAIRS))

@@ -76,8 +76,9 @@ SCHEMA_INCOMPATIBLE_CAUSES = (
     SCHEMA_CAUSE_BUILD_TOO_OLD, SCHEMA_CAUSE_FENCE_GENERATION_MISMATCH, SCHEMA_CAUSE_VERSION_UNREADABLE,
 )
 SCHEMA_INCOMPATIBLE_VERDICT_PREFIX = "schema_incompatible: "
-NEEDS_CONVERSION = ("it is the previous Hermes build's store (fork generation 1030); only a writable open "
-                    "of this build converts it, after an older gateway on it has stopped")
+NEEDS_CONVERSION = ("it is the previous Hermes build's store (fork generation 1030); this version's gateway "
+                    "converts it when it starts on this profile (stop the older gateway first), or "
+                    "persistence.sqlite._fork_conversion.convert_fork_store does it explicitly")
 NOT_ADMITTED = "this build neither converts nor writes that lineage"
 
 _FENCE_ABORT_PHRASE = "state db generation incompatible"
@@ -440,6 +441,39 @@ def _refusal(lineage: StoreLineage) -> IncompatibleSchemaError:
         cause=SCHEMA_CAUSE_FENCE_GENERATION_MISMATCH, expected_generation=STORED_SCHEMA_VERSION,
         actual_generation=actual, detail=f"{lineage.lineage} lineage at schema_version {lineage.stored}; {reason}",
     )
+
+
+def roll_back_hot_journal(path) -> None:
+    """SQLite's own crash recovery, ahead of a writable open's read-only lineage probe.
+
+    A hot rollback journal (a writer, a page copy included, killed mid-transaction) makes every
+    read-only connection fail with "attempt to write a readonly database", because only a writer can
+    roll it back. One read on a read-write connection does: the file returns to its last committed
+    state, as the first statement of any build's writable open would leave it. A journal a live
+    writer still owns is not hot and is left to that writer."""
+    from persistence.sqlite._state.dbfile import _connect_tracked_db
+
+    path = Path(path)
+    if not Path(f"{path}-journal").exists():
+        return
+    conn = _connect_tracked_db(str(path), tracking_path=path, timeout=1.0, isolation_level=None)
+    try:
+        conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+    finally:
+        conn.close()
+
+
+def conversion_owner(path) -> bool:
+    """Whether this process may convert the previous build's store at *path* on a writable open: only
+    a runtime that owns the profile (a gateway of this build, which reserves the home's ``gateway.lock``
+    before it opens any store). Every other open (a CLI command, the dashboard, doctor, an import, a
+    tool) refuses the store unchanged, so nothing but that start or an explicit
+    ``convert_fork_store`` call ever converts it."""
+    try:
+        from gateway.runtime_ownership import process_ownership
+    except ImportError:
+        return False
+    return process_ownership.owns(Path(path).parent)
 
 
 def refuse_unadmitted_lineage(path, *, convert: bool = False, timeout: Optional[float] = None) -> StoreLineage:

@@ -242,6 +242,11 @@ def _import(holder, conn, session_id, payload, *, owner):
     normalized, errors = _validate_import_payload(rows)
     if errors or not normalized or session_id != normalized[0]['session']['id']:
         raise AuthorityRefusal('invalid_params')
+    if conn.execute('SELECT 1 FROM sessions WHERE id=?', (session_id,)).fetchone():
+        # The import's own session already exists: refused, not skipped. A skip would answer with that
+        # session's revision, and the importer's follow-up rename would then retitle someone else's chat.
+        raise AuthorityRefusal('admission_conflict', field='session_id',
+                               detail=f'session {session_id} already exists; an import never writes into it')
     imported, skipped, parents = [], [], []
     for item in normalized:
         raw = item['session']

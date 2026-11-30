@@ -63,7 +63,10 @@ from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
 
-from ._fence import refuse_unadmitted_connection, refuse_unadmitted_lineage, serialized_connection_factory
+from ._fence import (
+    conversion_owner, refuse_unadmitted_connection, refuse_unadmitted_lineage, roll_back_hot_journal,
+    serialized_connection_factory,
+)
 from ._fence_admission import ForwardSchemaMigrationAdmissionError, migration_admission
 from ._schema import (
     _enter_fts_fail_open, _fts_table_probe, _init_schema, _is_fts_write_corruption_error,
@@ -562,7 +565,10 @@ class StoreHolder:
         # The lineage decision comes first, with SELECTs alone on a read-only connection: DDL is never
         # fenced, so a store this build may not write must leave this open byte-identical. The previous
         # build's 1030 store is converted (a new file, swapped in after verification), never relabelled.
-        lineage = refuse_unadmitted_lineage(self.db_path, convert=True)
+        roll_back_hot_journal(self.db_path)
+        # Only the profile's runtime owner (this build's gateway starting) converts on open; every
+        # other writable open refuses the previous build's store as it is.
+        lineage = refuse_unadmitted_lineage(self.db_path, convert=conversion_owner(self.db_path))
         if lineage.migratable:
             from ._fork_conversion import convert_fork_store
 

@@ -26,14 +26,12 @@ import pytest
 
 from tests.persistence_sqlite.fence.fork_store import (
     CORE_GOVERNED, AUTHORITY_GOVERNED, CURRENT_STAMP, FORK_STAMP, build_store, connect_as, expected_fences,
-    fence_triggers, file_fingerprint, isolate_home, lineage_view, read_ro, stored,
+    fence_triggers, file_fingerprint, isolate_home, lineage_view, open_as_gateway, read_ro, stored,
 )
 
 
 def _open_writable(db):
-    from persistence.sqlite._holder import StoreHolder
-
-    StoreHolder(db).close()
+    open_as_gateway(db)
 
 
 def _home_entries(db: Path) -> list:
@@ -138,28 +136,23 @@ def test_a_row_that_does_not_arrive_unchanged_stops_the_conversion(fork_db, monk
     assert file_fingerprint(fork_db) == before
 
 
-def test_a_failed_swap_keeps_the_original_and_its_journal_mode(fork_db, monkeypatch):
+def test_a_failed_page_copy_keeps_the_original_and_its_journal_mode(fork_db, monkeypatch):
     from persistence.sqlite import _fork_conversion
 
     view = lineage_view(fork_db)
     entries = _home_entries(fork_db)
-    real_replace = os.replace
-    calls = []
 
-    def failing_second_replace(src, dst):
-        calls.append(dst)
-        if len(calls) == 2:
-            raise OSError("injected rename failure")
-        return real_replace(src, dst)
+    def failing_copy(*_args):
+        raise OSError("injected page copy failure")
 
-    monkeypatch.setattr(_fork_conversion.os, "replace", failing_second_replace)
+    monkeypatch.setattr(_fork_conversion, "_copy_into", failing_copy)
 
-    with pytest.raises(OSError, match="injected rename failure"):
+    with pytest.raises(OSError, match="injected page copy failure"):
         _open_writable(fork_db)
 
     assert lineage_view(fork_db) == view and stored(fork_db) == FORK_STAMP
     assert file_fingerprint(fork_db)["journal_mode_header"] == (2, 2)  # WAL again
-    assert _home_entries(fork_db) == entries
+    assert _home_entries(fork_db) == entries  # no pre-conversion copy beside an unchanged original
 
 
 def test_a_commit_during_the_conversion_aborts_it_and_survives(fork_db, monkeypatch):
@@ -307,10 +300,32 @@ def _module_import(db):
                    env=env, check=True, timeout=120, capture_output=True)
 
 
+def _assembly_writer(db):
+    # The door every hermes_cli, gateway, cron and tools writer opens the store through.
+    import persistence_assembly
+
+    with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=db.parent), eager=True):
+        pass
+
+
+def _assembly_reader(db):
+    import persistence_assembly
+
+    with persistence_assembly.open_persistence_reader(db) as store:
+        store.ready()
+
+
+def _cli_writable_open(db):
+    from persistence.sqlite._holder import StoreHolder
+
+    StoreHolder(db).close()  # a writable open by anything but the profile's runtime owner
+
+
 _READERS = {
     "read_only_holder": _read_only_holder, "browse_reconcile": _browse, "drift_probe": _drift_probe,
     "readiness_probe": _readiness_probe, "lineage_verdict": _lineage_verdict, "doctor_health": _doctor_health,
-    "module_import": _module_import,
+    "module_import": _module_import, "cli_writable_open": _cli_writable_open,
+    "assembly_writer": _assembly_writer, "assembly_reader": _assembly_reader,
 }
 
 
@@ -368,13 +383,17 @@ def _release(child: subprocess.Popen) -> None:
 
 
 def test_conversion_is_refused_while_an_older_gateway_holds_the_runtime_lock(fork_db):
+    from gateway.runtime_ownership import OwnershipConflict
     from persistence.sqlite._fence_admission import ForwardSchemaMigrationAdmissionError
+    from persistence.sqlite._fork_conversion import convert_fork_store
 
     gateway = _holding(_LOCK_HOLDER, fork_db.parent / "gateway.lock")
     try:
         before = file_fingerprint(fork_db)
-        with pytest.raises(ForwardSchemaMigrationAdmissionError, match="a running gateway"):
+        with pytest.raises(OwnershipConflict):  # this build's gateway cannot even start on the profile
             _open_writable(fork_db)
+        with pytest.raises(ForwardSchemaMigrationAdmissionError, match="a running gateway"):
+            convert_fork_store(fork_db)  # nor does the explicit conversion go ahead
         assert file_fingerprint(fork_db) == before
     finally:
         _release(gateway)
@@ -396,3 +415,12 @@ def test_conversion_is_refused_while_another_process_holds_the_store_open(fork_d
         assert stored(fork_db) == FORK_STAMP
     finally:
         _release(reader)
+
+
+def test_the_gateways_own_open_through_the_assembly_converts(fork_db):
+    from tests.persistence_sqlite.fence.fork_store import runtime_owner
+
+    before = lineage_view(fork_db)
+    with runtime_owner(fork_db):
+        _assembly_writer(fork_db)
+    assert stored(fork_db) == 1033 and lineage_view(fork_db, like=before) == before

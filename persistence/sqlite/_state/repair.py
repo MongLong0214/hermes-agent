@@ -844,7 +844,9 @@ def _db_opens_cleanly(db_path: Path) -> Optional[str]:
     # probed: its fences would refuse the rolled-back write, and that refusal is not damage. The
     # verdict names the lineage, so doctor reports it as unchecked rather than as corruption.
     if verdict := schema_incompatibility_verdict(db_path):
-        return verdict
+        from persistence.core.admin import HealthCheckUnavailable
+
+        return HealthCheckUnavailable(verdict)  # unchecked, never damage: no caller routes it to repair
     # ── Strategy 0.5: rebuild stale B-tree indexes (#63386) ── PRAGMA integrity_check can report "wrong #
     # of entries in index" when a B-tree index (e.g. idx_sessions_handoff_state) falls out of sync with its
     # base table. REINDEX rewrites the index b-tree from the canonical table rows using the existing index

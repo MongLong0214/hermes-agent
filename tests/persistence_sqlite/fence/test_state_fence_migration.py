@@ -13,7 +13,7 @@ import pytest
 
 from tests.persistence_sqlite.fence.fork_store import (
     AUTHORITY_GOVERNED, CORE_GOVERNED, CURRENT_STAMP, FORK_STAMP, TARGET_GOVERNED, build_store, connect_as,
-    expected_fences, fence_triggers, isolate_home, read_ro, stored, tables_present,
+    expected_fences, fence_triggers, isolate_home, open_as_gateway, read_ro, stored, tables_present,
 )
 
 # Governed tables a fixture can leave empty: seeded at this build's generation so the UPDATE and
@@ -81,6 +81,7 @@ def _lifecycle(db_path) -> dict:
 
 def test_the_previous_builds_store_serves_a_full_lifecycle_after_conversion(tmp_path, monkeypatch):
     db_path = build_store(isolate_home(tmp_path, monkeypatch) / "state.db", "fork1030")
+    open_as_gateway(db_path)  # this build's gateway starts on the profile and converts it
 
     observed = _lifecycle(db_path)
 
@@ -99,10 +100,8 @@ def _first_row_update(conn, table: str) -> str:
 
 @pytest.mark.parametrize("generation", [FORK_STAMP, None], ids=["previous-build-generation", "no-udf"])
 def test_after_conversion_only_this_generation_writes_a_governed_table(tmp_path, monkeypatch, generation):
-    from persistence.sqlite._holder import StoreHolder
-
     db_path = build_store(isolate_home(tmp_path, monkeypatch) / "state.db", "fork1030")
-    StoreHolder(db_path).close()
+    open_as_gateway(db_path)
     seeder = connect_as(db_path, CURRENT_STAMP)
     try:
         for sql in _SEED_EMPTY_GOVERNED:
@@ -183,7 +182,7 @@ def test_conversion_record_names_both_generations(tmp_path, monkeypatch):
     from persistence.sqlite._holder import StoreHolder
 
     db_path = build_store(isolate_home(tmp_path, monkeypatch) / "state.db", "fork1030")
-    StoreHolder(db_path).close()
+    open_as_gateway(db_path)
 
     (value,), = read_ro(db_path, "SELECT value FROM state_meta WHERE key = ?", (CONVERSION_META_KEY,))
     record = json.loads(value)

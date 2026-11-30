@@ -14,6 +14,7 @@ independent oracle for the production builder.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from pathlib import Path
@@ -297,3 +298,24 @@ def isolate_home(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
     return hermes_home
+
+
+@contextlib.contextmanager
+def runtime_owner(db: Path):
+    """This process as the profile's runtime owner, as a gateway of this build is from its boot on: it
+    holds the home's ``gateway.lock`` reservation, the one opener allowed to convert on open."""
+    from gateway.runtime_ownership import process_ownership
+
+    process_ownership.reserve([Path(db).parent])
+    try:
+        yield
+    finally:
+        process_ownership.release(Path(db).parent)
+
+
+def open_as_gateway(db: Path) -> None:
+    """A writable open by this build's gateway starting on the profile (it converts a 1030 store)."""
+    from persistence.sqlite._holder import StoreHolder
+
+    with runtime_owner(db):
+        StoreHolder(Path(db)).close()

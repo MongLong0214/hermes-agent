@@ -14,8 +14,9 @@
 # it at a real profile, with PYTHONPATH set to the one tree it tests (it asserts `hermes_state`
 # imports from there) and no bytecode written.
 #   1. The fork creates and writes the store (a session lineage: root, continuation, branch).
-#   2. This candidate (HEAD plus the working tree) converts it and writes; the session ids, parent
-#      chains and message counts the fork wrote are unchanged, and the pre-conversion copy is kept.
+#   2. This candidate (HEAD plus the working tree) refuses it from a plain writable open, then, owning
+#      the profile as its gateway does, converts it and writes; the session ids, parent chains and
+#      message counts the fork wrote are unchanged, and the pre-conversion copy is kept.
 #   3. The fork reopens it and is refused; a fork raw write aborts on the fence.
 #   4. Plain upstream opens it; its governed writes fail and the stored value is kept.
 # Nothing here ever opens a live store: there is no option to name one.
@@ -143,13 +144,24 @@ def fork_writes():
 def candidate_converts():
     from persistence.sqlite._fence import STORED_SCHEMA_VERSION
     before = facts()
+    from gateway.runtime_ownership import process_ownership
     print(f"  candidate stored generation: {STORED_SCHEMA_VERSION}")
     print(f"  before: {before}")
-    session_db = SessionDB(db_path=db)
+    refused = raised(lambda: SessionDB(db_path=db).close())
+    print(f"  candidate open without owning the profile (a CLI): {describe(refused)}")
+    if facts() != before:
+        print("  FAIL: a non-owner open changed the store")
+        return False
+    # As this build's gateway does from its boot on: it owns the profile's gateway.lock, then opens.
+    process_ownership.reserve([db.parent])
     try:
-        turn(session_db, "xb-cand", "written by the candidate")
+        session_db = SessionDB(db_path=db)
+        try:
+            turn(session_db, "xb-cand", "written by the candidate")
+        finally:
+            session_db.close()
     finally:
-        session_db.close()
+        process_ownership.release(db.parent)
     after = facts()
     print(f"  after: {after}")
     written = json.loads(_LINEAGE.read_text())
@@ -157,7 +169,8 @@ def candidate_converts():
     copies = sorted(db.parent.glob("state.db.pre-1033-conversion-*"))
     print(f"  lineage (B2 after): {kept}")
     print(f"  pre-conversion copy: {[c.name for c in copies]}, its lineage: {lineage(copies[0]) if copies else None}")
-    return (after["stored"] == [STORED_SCHEMA_VERSION] and after["fence_literals"] == [STORED_SCHEMA_VERSION]
+    return (type(refused).__name__ == "IncompatibleSchemaError"
+            and after["stored"] == [STORED_SCHEMA_VERSION] and after["fence_literals"] == [STORED_SCHEMA_VERSION]
             and (after["sessions"], after["messages"]) == (before["sessions"] + 1, before["messages"] + 2)
             and kept == written and len(copies) == 1 and lineage(copies[0]) == written)
 
