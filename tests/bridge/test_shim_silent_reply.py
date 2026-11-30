@@ -7,7 +7,9 @@ notice posted to its thread, the other as the turn's "No reply" explanation post
 shim now offers, in buzz-acp's ``[Context]``, exactly ``[SILENT]`` as the answer that means no reply, and
 an answer that is exactly that marker is journaled as silent and not posted. Empty or reasoning-only
 output stays the gateway's error path; nothing here reads it as silence. Silence is the peer's alone: an
-owner message, or a CTO message relaying the owner, is never offered it, and its [SILENT] answer is posted.
+owner message, or a CTO message relaying the owner, is never offered it. A verified owner relay the gateway
+judged owed a reply (#107) is never completed by [SILENT]: its body is not posted, the thread gets the
+unanswered notice, and the event stays open.
 
 The light cases drive the real shim's ``handle()`` with ``submit`` stubbed; the last one runs it against
 the real canonical handler, coordinator and SQLite of an in-process gateway (``test_shim_text_cap_notice``).
@@ -331,16 +333,38 @@ def _prove_owner_relay(actor):
                       "<<<owner", _OWNER_TEXT, "owner>>>", "CTO: 원일이 제 세션에 직접 입력한 지시입니다."])
 
 
-def test_a_verified_owner_relay_answered_silent_is_posted_through_the_gateway(gw, gateway_shim):
-    relay = _prove_owner_relay(SIGNER)
-    _answer_with(gw.actor, SILENT)
-    drive(gateway_shim, report(relay))
+RELAY_EVENT = "d" * 64
 
-    [sent] = gw.sent()
-    assert _offer_lines(sent["text"]) == []
-    assert gw.actor.kinds == ["owner_relay"]  # the gateway verified it and ran the owner's turn
-    [receipt] = [json.loads(value) for value in gw.rows("canonical-receipt:").values()]
-    assert receipt["state"] == "terminal" and receipt["response"]["terminal_text"] == SILENT
-    [post] = gateway_shim.posts()
-    assert post["stdin"].endswith(SILENT)
-    assert gateway_shim.journal()["state"] == "sent"
+
+def test_a_silent_owner_relay_stays_open_while_a_silent_progress_report_is_complete(gw, gateway_shim):
+    """#107 (CEO ruling on fabdc435). The same [SILENT] answer, through the real gateway, means two things:
+    to an ordinary progress report from the room's peer it is the no-reply answer (journaled silent,
+    nothing posted, the event complete); to a verified owner relay, which is owed a reply, it completes
+    nothing: the [SILENT] body is never posted, the thread is told once that the relay went unanswered,
+    and the event stays open for a new owner turn."""
+    _answer_with(gw.actor, SILENT)
+    drive(gateway_shim, report())  # an ordinary progress report
+    progress_posts = gateway_shim.posts()
+
+    relay = _prove_owner_relay(SIGNER)
+    drive(gateway_shim, report(relay, event_id=RELAY_EVENT), rpc_id=2)
+
+    progress_sent, relay_sent = gw.sent()
+    assert len(_offer_lines(progress_sent["text"])) == 1 and _offer_lines(relay_sent["text"]) == []
+    assert gw.actor.kinds == ["canonical_peer", "owner_relay"]  # a peer turn, then the owner turn the relay proved
+    receipts = [json.loads(value) for value in gw.rows("canonical-receipt:").values()]
+    assert sorted(r["response"]["terminal_text"] for r in receipts) == [SILENT, SILENT]
+    [relay_receipt] = [r for r in receipts if r["response"].get("disposition") == "owner_relay"]
+    assert "resolved" not in relay_receipt["response"]  # [SILENT] declares nothing resolved
+
+    # The progress report: silent, complete, nothing posted.
+    assert progress_posts == []
+    assert gateway_shim.journal(EVENT)["state"] == "silent"
+    assert gateway_shim.recovery_delivery_state(EVENT) == "answered"
+
+    # The owner relay: not completed and not posted as [SILENT]; one unanswered notice, the event open.
+    [notice] = gateway_shim.posts()
+    assert SILENT not in notice["stdin"]
+    assert gateway_shim.UNANSWERED_NOTICE.format(disposition="owner_relay", event=RELAY_EVENT) in notice["stdin"]
+    assert (gateway_shim.journal(RELAY_EVENT) or {}).get("state") != "silent"
+    assert gateway_shim.recovery_delivery_state(RELAY_EVENT) != "answered"
