@@ -114,21 +114,23 @@ def test_a_foreign_claims_user_row_is_not_a_recovery_nudge(gw, shim, monkeypatch
 @pytest.mark.parametrize("keep_reason", ["selector_refused", "record_refused"])
 def test_competing_record_observation_still_has_our_answer_in_readable_fallback(gw, shim, monkeypatch, keep_reason):
     """Observe the different read sources, without assuming O3 replay recovery is required by O4."""
-    claim = gw.db.claim_meta_once
+    # v0.23.5: the receipt writes go through gateway.canonical_store.CanonicalMeta over the store handle.
+    from gateway.canonical_store import CanonicalMeta
+    claim = CanonicalMeta.claim_meta_once
 
-    def competing_record(key, value, **kwargs):
+    def competing_record(self, key, value, **kwargs):
         if key.startswith("canonical-answer-kept:"):
             competing = json.loads(value)
             competing["owner"] = "0" * 32
             competing["answer"]["response"]["terminal_text"] = "OTHER CLAIM'S ANSWER"
             competing["answer_sha256"] = hashlib.sha256(b"OTHER CLAIM'S ANSWER").hexdigest()
-            assert claim(key, json.dumps(competing), **kwargs)
-        return claim(key, value, **kwargs)
+            assert claim(self, key, json.dumps(competing), **kwargs)
+        return claim(self, key, value, **kwargs)
 
-    monkeypatch.setattr(gw.db, "claim_meta_once", competing_record)
+    monkeypatch.setattr(CanonicalMeta, "claim_meta_once", competing_record)
     if keep_reason == "record_refused":
         gw.actor.shape = "plain"
-        monkeypatch.setattr(gw.db, "compare_and_set_meta", lambda *args, **kwargs: False)
+        monkeypatch.setattr(CanonicalMeta, "compare_and_set_meta", lambda *args, **kwargs: False)
     o4._drive(shim)
     if keep_reason == "selector_refused":
         o4._reached_the_refusal(gw, shim)
@@ -138,7 +140,7 @@ def test_competing_record_observation_still_has_our_answer_in_readable_fallback(
     [value] = gw.rows("canonical-answer-kept:").values()
     [receipt_key] = gw.rows("canonical-receipt:")
     coordinator = o4.CanonicalReceiptCoordinator(None)
-    replay_kept = coordinator._read_records(gw.db, receipt_key, gw.home)[0]
+    replay_kept = coordinator._read_records(CanonicalMeta(gw.db), receipt_key, gw.home)[0]  # v0.23.5 seam
     fingerprint = json.loads(value)["fingerprint"]
     assert coordinator._decode_kept(replay_kept, fingerprint).failure["answer_kept"] is True
     replay_text = json.loads(replay_kept)["answer"]["response"]["terminal_text"]
@@ -227,7 +229,8 @@ def test_a_prompt_thread_exception_releases_the_slot_and_posts_one_failure(gw, s
 
 
 def test_refusal_kept_before_a_failed_terminal_write_never_becomes_success(gw, shim, monkeypatch):
-    monkeypatch.setattr(gw.db, "compare_and_set_meta", lambda *args, **kwargs: False)
+    from gateway.canonical_store import CanonicalMeta  # v0.23.5: the seam the receipt writes go through
+    monkeypatch.setattr(CanonicalMeta, "compare_and_set_meta", lambda *args, **kwargs: False)
     o4._drive(shim)
     o4._reached_the_refusal(gw, shim)
     assert o4._receipt(gw)["state"] == "pending"
