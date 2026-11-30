@@ -31,11 +31,14 @@ def main() -> int:
 
     import hermes_startup_watchdog as watchdog
     from gateway.runtime_ownership import process_ownership
-    from persistence.sqlite._fence import probe_store_lineage
+    from persistence.sqlite._fence import probe_store_lineage, roll_back_hot_journal
     from persistence.sqlite._fork_conversion import store_bytes
     from persistence.sqlite._holder import StoreHolder
 
     size = store_bytes(store)
+    # As the gateway's writable open does first: a killed conversion's hot rollback journal makes every
+    # read-only connection fail ("attempt to write a readonly database") until a writer rolls it back.
+    roll_back_hot_journal(store)
     lineage = probe_store_lineage(store)
     if not lineage.migratable:
         print(json.dumps({"store": str(store), "error": f"not a 1030 store ({lineage.lineage} {lineage.stored})"}))

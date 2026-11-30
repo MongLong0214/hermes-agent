@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """This build's first start on a store, as the gateway boots: the startup watchdog armed, the profile's
-runtime reservation taken, then the store opened (which converts a fork 1030 store). Unlike
-``tests.persistence_sqlite.fence.conversion_bound`` it reads nothing before the open, so a store a killed
-conversion left with a hot rollback journal is opened the way the gateway opens it (a read-only probe of
-such a store fails with "attempt to write a readonly database"). Prints one JSON line."""
+runtime reservation taken, then the store opened (which converts a fork 1030 store). It reads nothing
+before the open, so a store a killed conversion left with a hot rollback journal is opened exactly the
+way the gateway opens it. Prints one JSON line."""
 from __future__ import annotations
 
 import argparse

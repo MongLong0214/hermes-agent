@@ -248,8 +248,27 @@ def test_a_kill_around_the_page_copy_recovers_to_the_original_or_the_converted_s
     assert stored(fork_db) == CURRENT_STAMP
     assert lineage_view(fork_db, like=before) == before
     assert not Path(f"{fork_db}-journal").exists()
-    copies = sorted(fork_db.parent.glob("state.db.pre-1033-conversion-*"))
-    assert copies and all(lineage_view(copy) == before for copy in copies)
+    [copy] = _copies(fork_db)  # the killed attempt's copy is not kept beside this one
+    assert lineage_view(copy) == before
+
+
+def _copies(db: Path) -> list:
+    return sorted(db.parent.glob(f"{db.name}.pre-1033-conversion-*"))
+
+
+def test_two_kills_during_the_page_copy_then_a_recovery_keep_one_pre_conversion_copy(fork_db):
+    before = lineage_view(fork_db)
+
+    for _attempt in range(2):
+        assert _kill_conversion(fork_db, "mid_copy_spilled") == -signal.SIGKILL
+        assert Path(f"{fork_db}-journal").exists()
+        assert len(_copies(fork_db)) == 1
+
+    _open_writable(fork_db)
+    assert stored(fork_db) == CURRENT_STAMP
+    assert lineage_view(fork_db, like=before) == before
+    [copy] = _copies(fork_db)
+    assert lineage_view(copy) == before
 
 
 # ── (c) the supported size bound ──

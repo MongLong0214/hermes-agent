@@ -48,6 +48,14 @@ FORK_STORED_SCHEMA_VERSION = FENCE_LINEAGE_BASE + FORK_SCHEMA_VERSION
 # refusal can name them; never converted here.
 FORK_LEGACY_GENERATIONS = frozenset({27, 28, 29})
 
+# This build's lineage marker: a ``state_meta`` row written in the same transaction as this build's stamp
+# on every store it fences (fresh, adopted from upstream, or the target of the fork conversion, which is a
+# fresh store). Another fork line stamps the same 1033 under the same fence text (the e4 line's in-place
+# migration of the 1030 store), so a 1033 stamp without this row is not this build's store: refused
+# before any write.
+LINEAGE_MARKER_KEY = "state_db_lineage"
+LINEAGE_MARKER_VALUE = "hermes-v0.23.5-fence-1033"
+
 TURN_FENCE_FUNCTION = "hermes_turn_fence_generation"
 FENCE_OPERATIONS = ("INSERT", "UPDATE", "DELETE")
 CORE_GOVERNED_TABLES = (
@@ -357,6 +365,13 @@ def decode_store_lineage(cursor) -> StoreLineage:
             raise IncompatibleSchemaError(
                 cause=SCHEMA_CAUSE_BUILD_TOO_OLD, expected_generation=STORED_SCHEMA_VERSION, actual_generation=stored,
             )
+        if stored == STORED_SCHEMA_VERSION and not has_lineage_marker(cursor, tables):
+            raise IncompatibleSchemaError(
+                cause=SCHEMA_CAUSE_FENCE_GENERATION_MISMATCH, expected_generation=STORED_SCHEMA_VERSION,
+                actual_generation=stored,
+                detail=(f"another fork line's store: stamped {stored} under the same fences but without this build's "
+                        f"lineage marker (state_meta {LINEAGE_MARKER_KEY}), as the e4 line writes it"),
+            )
         return StoreLineage(LINEAGE_FENCED, stored, stored - FENCE_LINEAGE_BASE, **shape)
     if stored > SCHEMA_VERSION:
         raise IncompatibleSchemaError(
@@ -365,6 +380,14 @@ def decode_store_lineage(cursor) -> StoreLineage:
     if _has_fork_markers(cursor, tables, shape["fence_literals"]):
         return StoreLineage(LINEAGE_FORK, stored, stored, **shape)
     return StoreLineage(LINEAGE_UPSTREAM, stored, stored, **shape)
+
+
+def has_lineage_marker(cursor, tables) -> bool:
+    """This build's lineage marker is on the store (SELECT only)."""
+    if "state_meta" not in tables:
+        return False
+    return cursor.execute("SELECT 1 FROM state_meta WHERE key = ? AND value = ? LIMIT 1",
+                          (LINEAGE_MARKER_KEY, LINEAGE_MARKER_VALUE)).fetchone() is not None
 
 
 def _has_fork_markers(cursor, tables: set, literals: frozenset) -> bool:
@@ -609,6 +632,10 @@ def apply_fence_delta(cursor, *, admit: Optional[Callable[[StoreLineage], None]]
             cursor.execute("INSERT INTO schema_version (version) VALUES (?)", (STORED_SCHEMA_VERSION,))
         elif current.lineage == LINEAGE_UPSTREAM:
             cursor.execute("UPDATE schema_version SET version = ?", (FENCE_LINEAGE_BASE + current.gate,))
+        if current.lineage in (LINEAGE_FRESH, LINEAGE_UPSTREAM):
+            # The store becomes this build's in this transaction: its lineage marker lands with the stamp.
+            cursor.execute("INSERT OR REPLACE INTO state_meta (key, value) VALUES (?, ?)",
+                           (LINEAGE_MARKER_KEY, LINEAGE_MARKER_VALUE))
         if not fences_exact(cursor):
             raise RuntimeError("turn-fence trigger verification failed after the fence delta")
         return current

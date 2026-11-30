@@ -71,15 +71,16 @@ def _home_bytes(home: Path) -> int:
     return total
 
 
-def _copies(home: Path) -> int:
-    return len(list(home.glob("state.db.pre-1033-conversion-*")))
+def _copies(home: Path) -> frozenset:
+    return frozenset(p.name for p in home.glob("state.db.pre-1033-conversion-*"))
 
 
-def _swapping(home: Path, baseline: int = 0) -> bool:
-    """The conversion has reached its swap: a new pre-conversion copy has appeared beside the store. Before
-    that a reader is a foreign holder the conversion refuses to run beside (it aborts), so the probe only
-    reads from here on, when the conversion holds the store exclusively."""
-    return _copies(home) > baseline
+def _swapping(home: Path, baseline: frozenset = frozenset()) -> bool:
+    """The conversion has reached its swap: a new pre-conversion copy has appeared beside the store (by
+    name: the conversion removes an earlier attempt's copy before it places its own). Before that a reader
+    is a foreign holder the conversion refuses to run beside (it aborts), so the probe only reads from here
+    on, when the conversion holds the store exclusively."""
+    return bool(_copies(home) - baseline)
 
 
 class Samplers:
@@ -225,9 +226,9 @@ def killed(args) -> dict:
             fired = None
             while proc.poll() is None:
                 staging = any(p.is_dir() for p in home.glob(".state.db.convert-*"))
-                copies = list(home.glob("state.db.pre-1033-conversion-*"))
+                swapping = _swapping(home, baseline)
                 if (args.kill_at == "build" and staging and time.monotonic() - started > args.build_delay_s
-                        and len(copies) == baseline) or (args.kill_at == "swap" and len(copies) > baseline):
+                        and not swapping) or (args.kill_at == "swap" and swapping):
                     proc.send_signal(signal.SIGKILL)
                     fired = round(time.monotonic() - started, 1)
                     break

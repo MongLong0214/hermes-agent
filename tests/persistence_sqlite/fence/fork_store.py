@@ -37,7 +37,7 @@ OPERATIONS = ("INSERT", "UPDATE", "DELETE")
 
 KINDS = (
     "fork1030", "fresh", "upstream30", "upstream33", "stored1034", "upstream34", "fenced1031",
-    "two_row", "text_scalar", "unowned_fence",
+    "two_row", "text_scalar", "unowned_fence", "e4_1033",
 )
 # Kinds this build refuses at every opener, with the IncompatibleSchemaError cause.
 REFUSED_KINDS = {
@@ -47,6 +47,7 @@ REFUSED_KINDS = {
     "two_row": "SCHEMA_VERSION_UNREADABLE",
     "text_scalar": "SCHEMA_VERSION_UNREADABLE",
     "unowned_fence": "FENCE_GENERATION_MISMATCH",
+    "e4_1033": "FENCE_GENERATION_MISMATCH",
 }
 
 
@@ -217,6 +218,8 @@ _RESHAPE = {
     # Non-numeric: INTEGER affinity would silently coerce '1033' back to an integer.
     "text_scalar": lambda path: _raw(path, "UPDATE schema_version SET version = 'v1033'"),
     "unowned_fence": _unowned_fence,
+    # The e4 line's store: the same 1033 stamp and fence text, without this build's lineage marker.
+    "e4_1033": lambda path: _raw(path, "DELETE FROM state_meta WHERE key = 'state_db_lineage'"),
 }
 
 
