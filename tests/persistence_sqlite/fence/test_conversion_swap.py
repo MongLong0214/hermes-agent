@@ -15,7 +15,6 @@ exclusive SQLite lock from the final checks to the end, so:
 
 from __future__ import annotations
 
-import json
 import os
 import signal
 import sqlite3
@@ -77,6 +76,14 @@ class _Writer:
         import time
         deadline = time.monotonic() + 30
         while sum(line.startswith("ack-") for line in self.lines) < count:
+            assert time.monotonic() < deadline and self.proc.poll() is None, self.lines[-5:]
+            time.sleep(0.01)
+
+    def wait_for_an_attempt(self) -> None:
+        """Until the writer has tried at least one write (acknowledged or refused) after its read got in."""
+        import time
+        deadline = time.monotonic() + 60
+        while not any(line.startswith(("ack-", "refused")) for line in self.lines):
             assert time.monotonic() < deadline and self.proc.poll() is None, self.lines[-5:]
             time.sleep(0.01)
 
@@ -158,6 +165,7 @@ def test_a_writer_that_opens_after_the_final_checks_is_held_off_then_refused(for
     monkeypatch.setattr(_fork_conversion, "_copy_into", open_a_writer_then_copy)
     try:
         _open_writable(fork_db)
+        writers[0].wait_for_an_attempt()  # the lock is gone: its next write meets the converted file
     finally:
         acks, refusals = writers[0].finish() if writers else ([], [])
 
@@ -277,8 +285,8 @@ _WATCHED_CONVERSION = textwrap.dedent('''
     from persistence.sqlite import _fork_conversion as fc
     db, renew = Path(sys.argv[1]), sys.argv[2] == "renew"
     wd._MAX_CPU_EXTENSIONS = 0           # no CPU-fallback rescue: only a lease keeps the process alive
-    wd._MAX_LEASE_S = 2.0                # every lease short, the schema open's own included
-    fc._LEASE_S, fc._RENEW_EVERY_S = 2.0, 0.05
+    wd._MAX_LEASE_S = 8.0                # every lease short, the schema open's own included
+    fc._LEASE_S, fc._RENEW_EVERY_S = 8.0, 0.05
     fc._renew._last = 0.0
     if not renew:
         fc._renew.__class__.__call__ = lambda self, *a: 0
@@ -287,12 +295,12 @@ _WATCHED_CONVERSION = textwrap.dedent('''
     def slow(conn, table, *args):
         real(conn, table, *args)
         # SQLite work, not a sleep: the progress handler only fires while statements run.
-        conn.execute("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1500000) "
+        conn.execute("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 6000000) "
                      "SELECT COUNT(*) FROM c").fetchone()
 
     fc._copy_table = slow
-    wd.arm_startup_watchdog(2.0, exit_code=75)
-    fc.convert_fork_store(db)             # ~0.5 s of SQLite work per table: far longer than one lease
+    wd.arm_startup_watchdog(8.0, exit_code=75)
+    fc.convert_fork_store(db)             # seconds of SQLite work per table: several leases' worth in all
     wd.disarm_startup_watchdog()
     print("converted", flush=True)
 ''')

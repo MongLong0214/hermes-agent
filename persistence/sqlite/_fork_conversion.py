@@ -127,9 +127,16 @@ class _Renewal:
 
         now = time.monotonic()
         if now - self._last >= _RENEW_EVERY_S:
-            self._last = now
-            report_startup_progress(_LEASE_S, phase=_PHASE)
+            self.force()
         return 0  # a progress handler returning non-zero would abort the statement
+
+    def force(self) -> None:
+        """Renew now: at each phase boundary, so work outside SQLite (a holder scan, a file move) starts
+        on a full lease."""
+        import time
+
+        self._last = time.monotonic()
+        report_startup_progress(_LEASE_S, phase=_PHASE)
 
 
 _renew = _Renewal()
@@ -655,6 +662,7 @@ def _swap(db_path: Path, source: sqlite3.Connection, baseline: int, snapshot: Pa
         try:
             if _data_version(source) != baseline:
                 raise ConversionError("the store changed while the swap prepared; it was left as it was")
+            _renew.force()
             refuse_foreign_holders(db_path, lineage)
         except BaseException:
             source.execute("ROLLBACK")
@@ -667,6 +675,7 @@ def _swap(db_path: Path, source: sqlite3.Connection, baseline: int, snapshot: Pa
         os.replace(snapshot, pre_copy)
         _fsync_dir(db_path.parent)
         report.pre_conversion_copy = str(pre_copy)
+        _renew.force()
         _copy_into(target, source)
         copied = True
         if not decode_store_lineage(source.cursor()).settled:
@@ -748,7 +757,9 @@ def convert_fork_store(db_path) -> ConversionReport:
             actual_generation=lineage.stored,
             detail=f"{lineage.lineage} lineage at schema_version {lineage.stored} is not the fork's 1030 store")
     _require_supported_size(db_path)
+    _renew.force()
     with migration_admission(db_path, lineage):
+        _renew.force()
         refuse_foreign_holders(db_path, lineage)
         # A page copy an earlier conversion was killed in rolls back to the original here.
         _settle_hot_journal(db_path)
@@ -766,14 +777,18 @@ def convert_fork_store(db_path) -> ConversionReport:
         source = _open_source(db_path)
         try:
             snapshot, target = staging / "source.db", staging / "state.db"
-            report_startup_progress(_LEASE_S, phase=_PHASE)
+            _renew.force()
             baseline = _snapshot(source, snapshot)
+            _renew.force()
             _verify_snapshot(snapshot)
             report.source_stamp = FORK_STORED_SCHEMA_VERSION
+            _renew.force()
             _build_and_copy(target, snapshot, report)
+            _renew.force()
             _verify_target(target, snapshot, db_path.parent, report)
             report.target_stamp = STORED_SCHEMA_VERSION
             _write_record(target, report)
+            _renew.force()
             _swap(db_path, source, baseline, snapshot, target, lineage, report)
             report.converted = True
         finally:

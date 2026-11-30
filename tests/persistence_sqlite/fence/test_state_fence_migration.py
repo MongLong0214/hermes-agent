@@ -179,7 +179,6 @@ def test_a_store_whose_fences_a_table_rebuild_dropped_gets_them_back(tmp_path, m
 
 def test_conversion_record_names_both_generations(tmp_path, monkeypatch):
     from persistence.sqlite._fork_conversion import CONVERSION_META_KEY
-    from persistence.sqlite._holder import StoreHolder
 
     db_path = build_store(isolate_home(tmp_path, monkeypatch) / "state.db", "fork1030")
     open_as_gateway(db_path)

@@ -827,6 +827,20 @@ def _retired_cjk_snapshot_health(db_path: Path, conn: sqlite3.Connection) -> Opt
     return reason
 
 
+def _lineage_refusal(conn) -> Optional[str]:
+    """``HealthCheckUnavailable`` naming the lineage when this build may not write the store as it stands."""
+    from persistence.core.admin import HealthCheckUnavailable
+    from persistence.sqlite._fence import (
+        SCHEMA_INCOMPATIBLE_VERDICT_PREFIX, IncompatibleSchemaError, refuse_unadmitted_connection,
+    )
+
+    try:
+        refuse_unadmitted_connection(conn.cursor())
+    except IncompatibleSchemaError as exc:
+        return HealthCheckUnavailable(f"{SCHEMA_INCOMPATIBLE_VERDICT_PREFIX}{exc}")
+    return None
+
+
 def _db_opens_cleanly(db_path: Path) -> Optional[str]:
     """Probe a DB on a fresh connection. Returns None if healthy, else a reason.
 
@@ -837,16 +851,8 @@ def _db_opens_cleanly(db_path: Path) -> Optional[str]:
 
     See #50502.
     """
-    from persistence.sqlite._fence import schema_incompatibility_verdict
     from persistence.sqlite._schema import _is_fts5_unavailable_error, retired_cjk_index_present
 
-    # A store this build does not write as it stands (the previous build's 1030 store included) is not
-    # probed: its fences would refuse the rolled-back write, and that refusal is not damage. The
-    # verdict names the lineage, so doctor reports it as unchecked rather than as corruption.
-    if verdict := schema_incompatibility_verdict(db_path):
-        from persistence.core.admin import HealthCheckUnavailable
-
-        return HealthCheckUnavailable(verdict)  # unchecked, never damage: no caller routes it to repair
     # ── Strategy 0.5: rebuild stale B-tree indexes (#63386) ── PRAGMA integrity_check can report "wrong #
     # of entries in index" when a B-tree index (e.g. idx_sessions_handoff_state) falls out of sync with its
     # base table. REINDEX rewrites the index b-tree from the canonical table rows using the existing index
@@ -855,6 +861,12 @@ def _db_opens_cleanly(db_path: Path) -> Optional[str]:
     try:
         with contextlib.closing(conn):
             conn.execute("PRAGMA journal_mode").fetchone()
+            # A store this build does not write as it stands (the previous build's 1030 store included) is
+            # not probed: its fences would refuse the rolled-back write, and that refusal is not damage.
+            # Decided with SELECTs on this connection (no second open for a concurrent repairer's holder
+            # scan to meet); the verdict names the lineage, so doctor reports it unchecked, never corrupt.
+            if (refused := _lineage_refusal(conn)) is not None:
+                return refused
             # Retirement must not hold the live write lock across a full integrity scan.
             if retired_cjk_index_present(conn.cursor()):
                 return _retired_cjk_snapshot_health(db_path, conn)
@@ -957,13 +969,6 @@ def repair_state_db_schema(db_path: Path, *, backup: bool = True) -> dict[str, A
     if not db_path.exists():
         report["error"] = f"{db_path} does not exist"
         return report
-    # A store this build does not write as it stands is healthy for the build that wrote it: no
-    # surgery, no backup, no fence stripped (the repair ladder rebuilds tables and their triggers).
-    from persistence.sqlite._fence import schema_incompatibility_verdict
-
-    if verdict := schema_incompatibility_verdict(db_path):
-        report["error"] = f"{verdict} No repair was attempted."
-        return report
     # Cross-restart cap: the in-memory claim bounds one process, but unhealable b-tree damage used to re-run
     # surgery + a fresh backup on EVERY restart.
     # Cross-restart attempt cap (#86747): the in-memory claim bounds one process, but a corruption class the
@@ -986,6 +991,14 @@ def repair_state_db_schema(db_path: Path, *, backup: bool = True) -> dict[str, A
             return report
 
         result = report
+        # A store this build does not write as it stands is healthy for the build that wrote it: no
+        # surgery, no backup, no fence stripped (the repair ladder rebuilds tables and their triggers).
+        # Decided under the repair lock, so a concurrent repairer's holder scan never meets this read.
+        from persistence.sqlite._fence import schema_incompatibility_verdict
+
+        if verdict := schema_incompatibility_verdict(db_path):
+            report["error"] = f"{verdict} No repair was attempted."
+            return report
         # Recheck exhaustion after acquisition: a queued repairer can have recorded the final failure while
         # this process waited.
         if _persistent_repair_attempts_exhausted(db_path):
