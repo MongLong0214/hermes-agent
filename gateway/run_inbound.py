@@ -1351,8 +1351,14 @@ class GatewayInboundMixin(
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """Handle an incoming message from any platform: auth → command check → running-agent
-        interrupt → get/create session → build context → run agent → return response."""
+        interrupt → get/create session → build context → run agent → return response. A follow-up
+        a canonical peer turn handed the session to runs under that reservation (run_busy)."""
+        from gateway.run_busy import run_reserved_turn
+        return await run_reserved_turn(self, event, GatewayInboundMixin._hm_handle_message)
+
+    async def _hm_handle_message(self, event: MessageEvent, _reservation: Optional[tuple]) -> Optional[str]:
         from gateway.run import _AGENT_PENDING_SENTINEL
+        _incoming = event  # admission may hand on a rewritten event; the queue holds this one
         _admitted = await self._hm_admit_event(event)
         if _admitted is None:
             return None
@@ -1386,7 +1392,11 @@ class GatewayInboundMixin(
         self._hm_evict_idle_stale_agent(_quick_key)
         if self._is_session_running(_quick_key):
             self._hm_evict_reaped_agent(_quick_key)
-        if self._is_session_running(_quick_key):
+        # While a canonical peer turn holds the session (or has handed it to the queued follow-up
+        # that has not claimed yet), every owner message waits in the FIFO, whatever the busy mode.
+        if _reservation is None and self._queues_behind_peer_turn(event, _quick_key):
+            return self._queue_behind_peer_turn(event, _quick_key)
+        if self._is_session_running(_quick_key) and _reservation is None:
             return await self._hm_handle_running_session_message(event, source, _quick_key)
 
         _handled, _result = await self._hm_dispatch_idle_commands(event, source, _quick_key)
@@ -1407,6 +1417,12 @@ class GatewayInboundMixin(
             if self._external_drain_active:
                 logger.info("Refusing new turn for session %s — external drain active.", _quick_key)
                 return t("gateway.busy.draining_maintenance")
+
+        if _reservation is None and self._queues_behind_peer_turn(event, _quick_key):
+            # A canonical peer turn was admitted during the awaits above: claiming now would overwrite
+            # its running slot and generation and fail its answer (canonical_turn_interrupted).
+            return self._queue_behind_peer_turn(event, _quick_key)
+        self._take_queued_event_for_claim(_incoming, _quick_key, _reservation)
 
         # Claim this session before any await: many awaits sit between here and _run_agent
         # registering the real AIAgent; without this sentinel a second message during any of them

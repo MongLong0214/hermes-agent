@@ -1044,6 +1044,31 @@ class CanonicalReceiptCoordinator:
         except Exception:
             raise ValueError("canonical_binding_stale") from None
 
+    def _session_rotating(self, session_key: str) -> bool:
+        """The session is mid-rotation (``/new``, typed or automatic): the event is refused busy and
+        its sender retries, into the new session. Checked before the cached agent is borrowed, which
+        a half-rotated session would answer stale."""
+        rotating = getattr(self._runner, "_session_rotating", None)
+        return callable(rotating) and rotating(session_key) is True
+
+    def _rotation_epoch(self, session_key: str) -> int:
+        epoch = getattr(self._runner, "_session_rotation_epoch", None)
+        value = epoch(session_key) if callable(epoch) else 0
+        return value if isinstance(value, int) else 0
+
+    def _busy_if_rotated(self, refusal: ValueError, session_key: str, epoch: int) -> ValueError:
+        """A refusal before the claim, for an event whose session began rotating after it was
+        resolved (its route, agent or row moved under it), is ``canonical_turn_busy``: the event never
+        ran, and its retry resolves the new session. Any other refusal stands."""
+        if str(refusal) in ("canonical_binding_stale", "canonical_agent_replaced") and (
+                self._session_rotating(session_key) or self._rotation_epoch(session_key) != epoch):
+            return ValueError("canonical_turn_busy")
+        return refusal
+
+    def _session_held(self, session_key: str) -> bool:
+        """A turn holds the session (or its FIFO's next input does), or it is mid-rotation."""
+        return _session_taken(self._runner, session_key) or self._session_rotating(session_key)
+
     async def _owner_relay(self, binding: CanonicalSurfaceBinding, event: CanonicalIngressEvent,
                            key: str) -> Any:
         """``(VerifiedRelay, metadata, rendering, revalidate)`` when *event* relays an owner instruction proven
@@ -1100,7 +1125,10 @@ class CanonicalReceiptCoordinator:
         except ValueError as refusal:
             if str(refusal) in {"canonical_principal_rejected", "canonical_roster_unavailable"}:
                 raise
+            # Mid-rotation the route, row or agent is between sessions: busy, retried into the new one.
+            refusal = self._busy_if_rotated(refusal, binding.session_key, self._rotation_epoch(binding.session_key))
             return self._recorded_or_refuse(binding, event, key, fingerprint, str(refusal))
+        epoch = self._rotation_epoch(proof.session_key)
         if cached_actor(self._runner, proof.session_key)[0] is None:
             # No agent cached (a clean restart, before any ordinary turn). An event already recorded
             # answers from its receipt here, as it always has; only an unrecorded one goes on to have
@@ -1113,9 +1141,11 @@ class CanonicalReceiptCoordinator:
         actor = db = relay = None
         try:
             # A cached agent is borrowed as always.
+            if self._session_rotating(proof.session_key):
+                raise ValueError("canonical_turn_busy")
             if cached_actor(self._runner, proof.session_key)[0] is not None:
                 actor, db = self._borrow_actor_db(self._runner, proof)
-            if _session_taken(self._runner, proof.session_key):
+            if self._session_held(proof.session_key):
                 raise ValueError("canonical_turn_busy")
             if actor is not None and _runs_tools_outside_hermes(actor):
                 raise ValueError("canonical_runtime_refused")
@@ -1135,6 +1165,7 @@ class CanonicalReceiptCoordinator:
                 peer = None
         except ValueError as refusal:
             refused = refusal if getattr(refusal, "reason", None) else None
+            refusal = self._busy_if_rotated(refusal, proof.session_key, epoch)
             try:
                 return self._recorded_or_refuse(binding, event, key, fingerprint, str(refusal), proof)
             except ValueError as exc:
@@ -1162,7 +1193,7 @@ class CanonicalReceiptCoordinator:
                 self._require_current_claim_target(proof, actor, db)
                 if event.expected_identity is not None:
                     self._require_expected_identity(proof, event.expected_identity)
-                if _session_taken(self._runner, proof.session_key):
+                if self._session_held(proof.session_key):
                     raise ValueError("canonical_turn_busy")
                 # An open user row would be merged with this peer turn by the agent's alternation
                 # repair, erasing the boundary between the two principals. Checked under the lease.
@@ -1177,6 +1208,7 @@ class CanonicalReceiptCoordinator:
                     await asyncio.to_thread(relay[3])
             except ValueError as refusal:
                 refused = refusal if getattr(refusal, "reason", None) else None
+                refusal = self._busy_if_rotated(refusal, proof.session_key, epoch)
                 try:
                     return self._recorded_or_refuse(binding, event, key, fingerprint, str(refusal), proof)
                 except ValueError as exc:
@@ -1439,3 +1471,10 @@ class CanonicalReceiptCoordinator:
                     dispatch(proof.session_key)
                 except Exception:
                     logger.exception("Failed to start the follow-up queued behind a canonical peer turn")
+                # Nothing queued took it: the session is idle, and an aged one is rotated now.
+                idle = getattr(self._runner, "_on_session_idle", None)
+                if callable(idle) and not self._runner._is_session_running(proof.session_key):
+                    try:
+                        idle(proof.session_key)
+                    except Exception:
+                        logger.exception("Session idle check after a canonical peer turn failed")

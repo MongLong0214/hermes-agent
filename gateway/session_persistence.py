@@ -474,12 +474,25 @@ class SessionPersistenceMixin:
         Read order (#9006 follow-up): the ``gateway_routing`` table in state.db is the primary source;
         sessions.json is the legacy import path for pre-migration installs (its entries are folded in for
         keys the DB doesn't have, then persisted to the DB on the next _save).
+
+        An existing-only reader may have read the index already (``_read_index_without_recovery_locked``):
+        what the first load does after the read (mirror rewrite, startup prune) is still owed, and runs here.
         """
+        owed = getattr(self, "_first_load_owed", None)
+        if self._loaded and owed is not None:
+            self._first_load_owed = None
+            self._finish_first_load_locked(owed)
+            return
         if self._loaded:
             self._reconcile_recovered_routing_locked()
             self._promote_held_routes_locked()
             return
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self._finish_first_load_locked(self._read_routing_index_locked())
+
+    def _read_routing_index_locked(self) -> bool:
+        """The read half of the first load (lock held): routing rows, the legacy mirror import, origins
+        healed in memory. Writes nothing. True when the mirror owes a rewrite."""
         db_load_succeeded = self._load_routing_rows_locked()
         db_had_entries = db_load_succeeded and bool(self._entries)
         mirror_retired = self._import_legacy_sessions_json(db_had_entries)
@@ -489,7 +502,12 @@ class SessionPersistenceMixin:
         # would then keep the stale mirror entry over the newer DB row.
         self._heal_missing_origins(self._entries.values())
         self._routing_fallback_baseline = None if db_load_succeeded else self._routing_data_locked()
-        if mirror_retired and db_load_succeeded:
+        return bool(mirror_retired and db_load_succeeded)
+
+    def _finish_first_load_locked(self, rewrite_mirror: bool) -> None:
+        """What the first load does once the index is read (lock held): the mirror rewrite it owes,
+        then the startup prune."""
+        if rewrite_mirror:
             # Rewrite the mirror while the fences that kept those routes out still hold: a prune's
             # ages out, and the import would then restore the retired route.
             self._save()
@@ -502,6 +520,21 @@ class SessionPersistenceMixin:
                     logger.warning("gateway.session: could not strip retired routes from sessions.json", exc_info=True)
         # A hard crash skips graceful shutdown and leaves sessions.json pointing at ended sessions.
         self._prune_stale_sessions_locked()
+
+    def _read_index_without_recovery_locked(self) -> None:
+        """For existing-only readers (lock held): the routing index exactly as the lazy load reads it,
+        but none of what the lazy load then does to it — no stale-entry prune, no recovery or reopen of
+        an ended session, no repoint, no save, no directory created. The prune (and a mirror rewrite)
+        stays owed to the first ordinary load (``_ensure_loaded_locked``), so a route to an ended
+        session is read as it is and refused by the reader, and the ordinary path still heals it."""
+        if self._loaded:
+            return
+        try:
+            self._first_load_owed = self._read_routing_index_locked()
+        except BaseException:
+            # A read that failed after marking the store loaded still owes the prune.
+            self._first_load_owed = False if self._loaded else None
+            raise
 
     def _heal_missing_origins(self, entries) -> None:
         for entry in entries:

@@ -1461,15 +1461,23 @@ class SessionStore(
     def lookup_by_session_key_existing(self, session_key: str) -> Optional[SessionEntry]:
         """The entry for an exact key, read as it stands: never created, recovered, pruned or saved.
 
-        A store nothing has loaded yet answers None (a clean restart loads its routing index on the
-        first ordinary inbound or crash recovery, which this reader must never run), so a canonical
-        event arriving first is refused stale until then. A loaded store answers the same entry object
-        for the same key, which the canonical callers' identity re-checks rely on."""
+        A store nothing has loaded yet reads its routing index first, without recovery
+        (``_read_index_without_recovery_locked``): a clean restart loads it only on the first ordinary
+        inbound or crash recovery, so a canonical event arriving first found every binding stale; but
+        this reader must never prune, reopen or repoint a route, so a route to an ended session is
+        answered as it stands (and refused by the caller), and the prune stays owed to the first
+        ordinary load. A loaded store answers the same entry object for the same key, which the
+        canonical callers' identity re-checks rely on. A read that fails answers None."""
         if not isinstance(session_key, str) or not session_key:
             return None
         with self._lock:
             if not self._loaded:
-                return None
+                try:
+                    self._read_index_without_recovery_locked()
+                except Exception:
+                    logger.warning("gateway.session: index load for an existing-only lookup failed",
+                                   exc_info=True)
+                    return None
             return self._entries.get(session_key)
 
     def _should_reset(self, entry: SessionEntry, source: SessionSource) -> Optional[str]:
