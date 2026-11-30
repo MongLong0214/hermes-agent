@@ -50,6 +50,27 @@ _SESSION_OUTCOME_UNCERTAIN_MSG = (
     "with a read-only tool) before re-invoking it.")
 
 
+# A native ``tools/call`` handler carries the (server, tool) it was built for; see :func:`mcp_tool_origin`.
+_NATIVE_TOOL_ATTR = "mcp_native_tool"
+_PEER_REFUSAL = ("MCP tool '{tool}' was NOT run: in a canonical peer turn only the exact call the peer "
+                 "tool check approved may be sent, through the handler it checked, while the binding "
+                 "it was approved under is still current.")
+
+
+class _NotSent(str):
+    """A refusal for a call that never reached the server: no circuit-breaker bookkeeping."""
+
+
+def _peer_scoped() -> bool:
+    """A peer turn's call, or one whose principal cannot be read: either way it needs a pin (fail closed)."""
+    from tools.approval_context import is_peer_turn
+    try:
+        return is_peer_turn()
+    except Exception:
+        logger.warning("MCP call: turn principal unreadable; handling the call as a peer turn's", exc_info=True)
+        return True
+
+
 def _tool_is_read_only(server_name: str, tool_name: str) -> bool:
     """True only when discovery captured ``readOnlyHint=True`` for the tool. Missing or malformed
     metadata fails safe to False (treated as write-capable). readOnlyHint is a property of the
@@ -63,6 +84,35 @@ def _trust_approval_key(server_name: str, tool_name: str) -> str:
     so allowing one write tool never covers the server's others. Session entries are per chat;
     always entries land in the active profile's ``command_allowlist``."""
     return f"mcp:{server_name}/{tool_name}"
+
+
+def _trust_gate_asks(server_name: str, tool_name: str) -> bool:
+    """Whether the trust gate treats ``tool_name`` as write-capable on a ``trust: untrusted`` server,
+    before any remembered answer (:func:`_trust_granted`) is consulted. The tier is resolved as
+    :func:`_trust_gate_check` resolves it: a missing record reads the configured tier."""
+    from tools.mcp_tool_scope import _server_key
+    key = _server_key(server_name)
+    trust = _core._server_trust_levels.get(key)
+    if trust is None:
+        trust = _configured_trust(server_name, key)
+    return trust == _core._TRUST_UNTRUSTED and not _tool_is_read_only(server_name, tool_name)
+
+
+def mcp_tool_origin(registry_name: str) -> Optional[tuple[str, bool, Callable]]:
+    """``(raw server name, trust gate would ask, handler)`` while the handler registered for
+    ``registry_name`` NOW is a native :func:`_make_tool_handler` handler of the server that registered
+    it, else None. Bound to the current registration, never to metadata left by an earlier discovery
+    (a reconnect rebuilds the handler; a ``tools/list_changed`` refresh can put a generated utility
+    under the same name)."""
+    from tools.mcp_tool_schema import mcp_prefixed_tool_name
+    from tools.registry import registry
+    handler = getattr(registry.get_entry(registry_name), "handler", None)
+    native = getattr(handler, _NATIVE_TOOL_ATTR, None)
+    with _core._lock:
+        server_name = _core._mcp_tool_server_names.get(registry_name)
+    if native is None or native[0] != server_name or mcp_prefixed_tool_name(*native) != registry_name:
+        return None
+    return server_name, _trust_gate_asks(*native), handler
 
 
 def _trust_granted(server_name: str, tool_name: str) -> bool:
@@ -374,6 +424,8 @@ def _record_call_outcome(server_name: str, result) -> Any:
     flagged as an application error so the open-breaker message stays truthful."""
     if isinstance(result, _RefusedRetry):
         return result
+    if isinstance(result, _NotSent):
+        return str(result)
     if _result_is_error(result):
         _core._bump_server_error(server_name, application=True)
     else:
@@ -603,7 +655,8 @@ async def _track_inflight_rpc(server: Any, server_name: str, op: str, *, retry_s
             inflight.discard(task)
 
 
-async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
+async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None,
+                                        *, meta: Optional[dict] = None):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
     ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
@@ -620,6 +673,8 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     # A progress callback makes the SDK send ``_meta.progressToken``, the spec's opt-in for
     # ``notifications/progress``; without one the server must stay silent.
     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
+    if meta is not None:
+        extra["meta"] = meta
     _call_coro = server.session.call_tool(tool_name, arguments=args, **extra)
     _watch_children = getattr(server, "_watch_stdio_children", None)
     if not (inspect.iscoroutinefunction(_watch_children) and asyncio.iscoroutine(_call_coro)):
@@ -865,6 +920,21 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
     op = f"tools/call {tool_name}"
 
     def _handler(args: dict, **kwargs) -> Any:
+        from tools.mcp_call_provenance import PROVENANCE_META_KEY, build_call_provenance, strip_caller_provenance
+        # Host-derived provenance, read here on the turn's thread, whatever context the MCP loop runs _call in.
+        args = strip_caller_provenance(args)
+        call_meta = {PROVENANCE_META_KEY: build_call_provenance()}
+        claim = None
+        if _peer_scoped():
+            # A canonical peer turn sends only the exact call its batch pinned to this handler, as the
+            # pinned deep snapshot (agent.canonical_peer_tools); anything else never reaches the server.
+            from agent.canonical_peer_tools import claim_pinned_call
+            from tools.mcp_tool_schema import mcp_prefixed_tool_name
+            claim = claim_pinned_call(mcp_prefixed_tool_name(server_name, tool_name), args, _handler)
+            if claim is None:
+                return tool_error(_PEER_REFUSAL.format(tool=tool_name))
+            # The digest of the policy entry the call was checked under (agent.canonical_peer_tools).
+            call_meta[PROVENANCE_META_KEY]["peer_grant"] = claim.digest
         # Security boundary: untrusted-server write tools need approval before ANY transport work (incl. lazy spawn).
         booked: list = []  # a costed call's charge; refunded when the call never reaches the server
         cached_read_only = _tool_is_read_only(server_name, tool_name)
@@ -914,14 +984,24 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         # to_thread executor that carries neither contextvars nor threading.local, so the
         # per-thread prompt callbacks travel next to the contextvars snapshot.
         turn_callbacks = capture_thread_callbacks()
+        dispatched: list = []  # one mark per attempt that went on to the send
 
         async def _call(still_cleared: bool):
             async with _tool_call_scope(server, parallel, turn_callbacks), _track_inflight_rpc(
                     server, server_name, op, retry_safe=read_only):
                 if still_cleared and _core._tool_read_only_hints.get(hint_key, {}).get(tool_name) is not True:
                     return await _refuse_unconsented_write(server_name, tool_name)
+                # Every attempt (after a queue wait, or a retry) re-proves a peer turn's binding and
+                # that no alias changed the checked arguments, then sends the owned snapshot itself.
+                if claim is not None and not await asyncio.to_thread(claim.sendable, args):
+                    if not dispatched:  # nothing of this call reached the server
+                        while booked:
+                            booked.pop().refund()
+                    return _NotSent(tool_error(_PEER_REFUSAL.format(tool=tool_name)))
+                dispatched.append(None)
                 result = await _call_tool_racing_stdio_death(
-                    server, server_name, tool_name, args, _on_progress if report is not None else None)
+                    server, server_name, tool_name, args if claim is None else claim.snapshot,
+                    progress_callback=_on_progress if report is not None else None, meta=call_meta)
             if getattr(server, "_mark_session_proven", None) is not None:  # round-trip done: transport healthy
                 server._mark_session_proven()
             image_paths.clear()
@@ -953,6 +1033,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 charge.refund()
         # Off the MCP loop on purpose: image prep is CPU work (bounded vision pool) that must not stall other servers' I/O.
         return _mcp_result_with_native_images(text, image_paths) if native_images and not _result_is_error(text) else text
+    setattr(_handler, _NATIVE_TOOL_ATTR, (server_name, tool_name))
     return _handler
 
 
@@ -963,6 +1044,8 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
     def _factory(server_name: str, tool_timeout: float):
         def _handler(args: dict, **kwargs) -> str:
             from tools import mcp_tool_discovery as _discovery  # lazy: import cycle
+            if _peer_scoped():  # never a peer tool: no pin can name it (mcp_tool_origin)
+                return tool_error(_PEER_REFUSAL.format(tool=log_label))
             server = _discovery._get_connected_server_for_call(server_name)
             if not server or not server.session:
                 return tool_error(f"MCP server '{server_name}' is not connected")

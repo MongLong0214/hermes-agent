@@ -609,7 +609,10 @@ def save_permanent_allowlist(patterns: set):
 def is_approval_bypass_active_for_session(session_key: str) -> bool:
     """Canonical three-source bypass check: process ``--yolo`` (frozen at import), the
     session-scoped gateway ``/yolo`` toggle, ``approvals.mode: off``. Pure bypass
-    sub-expression only — hardline blocklist / permanent allowlist are the caller's job."""
+    sub-expression only — hardline blocklist / permanent allowlist are the caller's job.
+    A canonical peer turn never inherits the owner's bypass: authority follows the turn principal."""
+    if approval_context.is_peer_turn():
+        return False
     return (_YOLO_MODE_FROZEN or is_session_yolo_enabled(session_key) or approval_context._get_approval_mode() == "off")
 
 
@@ -653,6 +656,14 @@ def _denied(message: str, *, pattern_key: str, description: str, outcome: str, n
 def _blocked(message: str, *, pattern_key: str, description: str) -> dict:
     """Non-interactive block (cron / -q / unattended / no-human): no consent keys."""
     return {"approved": False, "message": message, "pattern_key": pattern_key, "description": description}
+
+
+def _peer_turn_block(pattern_key: str = "canonical_peer", description: str = "canonical peer turn") -> dict | None:
+    """A canonical peer turn gets no approval decision at all: no bypass, no prompt, no allowlist."""
+    if not approval_context.is_peer_turn():
+        return None
+    return _blocked("BLOCKED: this turn came from a canonical peer, not the owner; it has no tool or approval "
+                    "authority. Do not retry.", pattern_key=pattern_key, description=description)
 
 
 _SCAN_INCOMPLETE_BLOCK_MESSAGE = (
@@ -1023,7 +1034,15 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
     A key in ``SMART_MANUAL_ONLY_DESCRIPTIONS`` (osascript that can discard the operator's unsaved
     work) skips the guardian: its APPROVE is not the consent of the person who owns that work
     (#141346). The human answer then covers this one command; session/always are not offered.
+
+    In an owner turn run from a relayed owner instruction (``approval_context.is_relayed_owner_turn``)
+    nobody is asked: the action is refused outright, a definitive result the turn reports in its thread,
+    never a pending prompt for the owner. Every check before this one (hardline floor, bypass, allowlists,
+    pattern detection) is unchanged.
     """
+    if approval_context.is_relayed_owner_turn():
+        return _blocked("BLOCKED: this action " + approval_context.RELAYED_OWNER_REFUSAL,
+                        pattern_key=pattern_key, description=description)
     from agent.redact import redact_approval_display
 
     smart_denied = False
@@ -1224,6 +1243,8 @@ def _run_approval_gate(
     an explicit ``*_deny_message`` (the file-tool write gates word their own). ``pattern_keys``
     (default ``[pattern_key]``) are what a session/always answer persists.
     """
+    if (peer_block := _peer_turn_block(pattern_key, description)) is not None:
+        return peer_block
     # Hardline blocks are the caller's job BEFORE this gate, so yolo here only skips the recoverable approval layer.
     # ``approvals.mode: off`` is the third bypass source (the Desktop "Approvals: off" toggle writes it); the shell
     # guards honour it, so every action routed through this gate (computer_use, plugin rules, SSH-config writes,
@@ -1339,6 +1360,8 @@ def check_dangerous_command(command: str, env_type: str,
     """Detect a dangerous command and handle approval (pattern layer only). ``has_host_access``:
     a Docker sandbox that bind-mounts host paths must not skip approval.
     Returns ``{"approved": True/False, "message": str or None, ...}``."""
+    if (peer_block := _peer_turn_block()) is not None:
+        return peer_block
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _user_deny_block(command) or _approved()
     blocked = _floor_block(command)
@@ -1405,6 +1428,8 @@ def check_all_command_guards(command: str, env_type: str,
     """Run all pre-exec security checks and return a single approval decision. Plugins that
     want to veto or escalate a command do it from ``pre_tool_call``.
     ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow."""
+    if (peer_block := _peer_turn_block()) is not None:
+        return peer_block
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
         return _user_deny_block(command) or _approved()
 
@@ -1491,6 +1516,8 @@ def check_execute_code_guard(code: str, env_type: str, has_host_access: bool = F
     """
     pattern_key = "execute_code"
     description = _EXECUTE_CODE_DESCRIPTION
+    if (peer_block := _peer_turn_block(pattern_key, description)) is not None:
+        return peer_block
 
     # Isolated backends already sandbox the child.
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):

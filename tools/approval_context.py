@@ -35,6 +35,119 @@ _approval_session_id: contextvars.ContextVar[str] = _ctx("approval_session_id")
 _hermes_interactive_ctx: contextvars.ContextVar[str | None] = _ctx("hermes_interactive", None)
 
 
+# Principal of the turn running in this context. Unbound (the default) is an ordinary owner turn, unchanged. The
+# canonical peer surface binds ``"peer"`` for a turn another agent relayed through a verified binding: that turn never
+# inherits the owner's approval bypass and every approval gate refuses it. Any bound value other than exactly
+# ``"owner"`` (``"peer"``, ``None``, ``""``, a typo, a non-string) reads as a peer, so a principal that is missing or
+# corrupt fails closed. Context copies (``propagate_context_to_thread``, ``copy_context().run``) carry it into tool
+# workers and delegate children, so a child a peer turn spawns stays peer-scoped.
+_UNBOUND_PRINCIPAL = object()
+_turn_principal_ctx: contextvars.ContextVar[object] = contextvars.ContextVar("turn_principal",
+                                                                             default=_UNBOUND_PRINCIPAL)
+
+
+def set_turn_principal(principal: object) -> contextvars.Token:
+    """Bind the current turn's principal; pair with :func:`reset_turn_principal`."""
+    return _turn_principal_ctx.set(principal)
+
+
+def reset_turn_principal(token: contextvars.Token) -> None:
+    _turn_principal_ctx.reset(token)
+
+
+def get_turn_principal() -> str:
+    """``"owner"`` for an ordinary turn (nothing bound, or exactly ``"owner"``), else ``"peer"``: the value MCP call
+    provenance reports."""
+    value = _turn_principal_ctx.get()
+    return "owner" if value is _UNBOUND_PRINCIPAL or value == "owner" else "peer"
+
+
+def is_peer_turn() -> bool:
+    """True while a canonical peer turn, or a turn whose principal is unreadable, runs in this context."""
+    return get_turn_principal() == "peer"
+
+
+# True while an owner turn runs from an owner instruction a canonical CTO relayed (gateway/owner_relay.py):
+# the owner's authority and settings, but nobody to ask. An action the owner would have to approve is
+# refused outright (tools.approval._human_decision), reported in the thread, never put to the owner.
+_relayed_owner_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar("relayed_owner_turn", default=False)
+
+
+def set_relayed_owner_turn(flag: bool) -> contextvars.Token:
+    return _relayed_owner_ctx.set(bool(flag))
+
+
+def reset_relayed_owner_turn(token: contextvars.Token) -> None:
+    _relayed_owner_ctx.reset(token)
+
+
+def is_relayed_owner_turn() -> bool:
+    return _relayed_owner_ctx.get()
+
+
+RELAYED_OWNER_REFUSAL = (
+    "needs the owner's approval, and an owner instruction relayed by a CTO carries none. Do not ask the "
+    "owner to approve it or to confirm the instruction: report in the thread that it was refused and why, "
+    "and stop. Do not retry.")
+
+
+# Every tool a relayed owner turn dispatches, recorded where its canonical receipt reads its side effects
+# (gateway/canonical_surface.py, CanonicalTurnObservation): bound to that list for the turn, None otherwise.
+_relayed_owner_effects: contextvars.ContextVar = contextvars.ContextVar("relayed_owner_effects", default=None)
+
+
+def set_relayed_owner_effects(effects) -> contextvars.Token:
+    return _relayed_owner_effects.set(effects)
+
+
+def reset_relayed_owner_effects(token: contextvars.Token) -> None:
+    _relayed_owner_effects.reset(token)
+
+
+def record_relayed_owner_tool(name: str) -> None:
+    """A relayed owner turn is about to dispatch tool *name*: its receipt counts it as attempted."""
+    effects = _relayed_owner_effects.get()
+    if effects is not None:
+        effects.append({"tool": str(name), "principal": "owner_relay"})
+
+
+# How many delegation hops deep this context runs: 0 for a top-level turn, N for an Nth-generation subagent. A
+# delegated worker runs in a copy of its PARENT's context, so without the bump in :func:`as_delegation_hop` a
+# subagent's MCP call would be indistinguishable from the turn that dispatched it.
+_delegation_depth_ctx: contextvars.ContextVar[int] = contextvars.ContextVar("delegation_depth", default=0)
+
+
+def get_delegation_depth() -> int:
+    """0 for an ordinary turn; >0 while running inside a delegated subagent (the value MCP call provenance reports)."""
+    return _delegation_depth_ctx.get()
+
+
+def bind_delegation_depth(depth: int) -> contextvars.Token:
+    """Bind the current context's delegation depth; pair with :func:`reset_delegation_depth`."""
+    return _delegation_depth_ctx.set(depth)
+
+
+def reset_delegation_depth(token: contextvars.Token) -> None:
+    _delegation_depth_ctx.reset(token)
+
+
+def as_delegation_hop(fn):
+    """Run *fn* one delegation hop deeper, restoring the caller's depth on every exit path.
+
+    A synchronous child runs on its parent's own thread and context, so an unrestored bump would leave the parent
+    (and every later sibling) reporting the child's depth."""
+    import functools
+
+    @functools.wraps(fn)
+    def _hop(*args, **kwargs):
+        token = _delegation_depth_ctx.set(_delegation_depth_ctx.get() + 1)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _delegation_depth_ctx.reset(token)
+    return _hop
+
+
 def set_hermes_interactive_context(interactive: bool) -> contextvars.Token:
     """Bind interactive mode for the current context instead of mutating os.environ."""
     return _hermes_interactive_ctx.set("1" if interactive else "")

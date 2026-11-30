@@ -533,6 +533,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             logger.warning("MCP reload failed: %s", e)
             return t("gateway.reload_mcp.failed", error=e)
 
+    async def _build_agent_for_resolved_session(self, entry: Any) -> None:
+        """Build and cache the agent for an existing, resolved live session as an ordinary turn on it
+        would (the canonical surface's seam; ``run_turn_runner.build_agent_for_resolved_session``)."""
+        from gateway.run_turn_runner import build_agent_for_resolved_session
+        await build_agent_for_resolved_session(self, entry)
+
     def _get_proxy_url(self) -> Optional[str]:
         """Proxy URL if proxy mode is configured (GATEWAY_PROXY_URL env wins over ``gateway.proxy_url``).
         Per-profile like GATEWAY_PROXY_KEY: under multiplex a raw environ read would ship a secondary's
