@@ -1,38 +1,30 @@
 """The canonical surface's one seam onto the profile store.
 
-The canonical stack (receipt claims, terminals, kept answers, relay tokens, lineage digests, the
-open-tail check) needs a few things v0.23.5's storage interface does not offer as verbs:
+Every verb here is the storage layer's own (lane A, ``persistence``):
 
-* once-only and compare-and-set writes on ``state_meta`` keys (``StateMetaRepository`` has only
-  ``get``, ``set`` and ``list_prefix``);
-* the identity of the file a store handle opened;
-* the target-bind lineage-root digest (``hermes_state_target_bind`` is not in v0.23.5).
+* ``state_meta.claim_once`` / ``claim_all_once`` / ``compare_and_set``: one SQLite write transaction
+  each, atomic across processes, a multi-key claim whole or not at all; with ``file_identity`` refused
+  (``StoreReplaced``) unless the store opened exactly the proven file and its path still names it;
+* ``SQLiteStore.opened_file_identity``: the (device, inode) of the file the handle opened;
+* ``lineage.target_bind_root`` / ``target_bind_root_digest``: the target-bind lineage root and its
+  digest (``TargetBindLineageError`` for a chain that does not resolve);
+* ``messages.open_user_tail`` and ``messages.latest_conversation_role`` over the whole transcript.
 
-Until the storage layer provides them, :class:`CanonicalMeta` serializes its writes on one
-in-process lock per store file and re-reads under it. That makes them atomic among this gateway
-process's threads only, NOT across processes, and a multi-key claim is not one transaction. Every
-other read goes through the public repositories (``sessions``, ``lineage``, ``messages``,
-``state_meta``). Nothing here writes SQL or reaches into the SQLite backend except
-:func:`opened_file_identity`, which reads the holder's recorded file identity and falls back to
-the path's current identity.
+The storage errors those raise for a store or lineage that no longer proves the binding
+(``StoreReplaced``, ``PermanentStoreError`` for a read-only handle, ``TargetBindLineageError``) are
+``canonical_binding_stale`` here. What stays gateway-side is the judgement of an open tail's rows
+(delegation deliveries, /reload-mcp notices, rotation handoff notices): no principal's message.
 """
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import re
-import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
 logger = logging.getLogger(__name__)
-
-# The target-bind store's digest domain (production hermes_state_target_bind): ACP compares the digest
-# the identity route and MCP provenance report with the one its target-bind receipt committed to.
-LINEAGE_ROOT_DIGEST_DOMAIN = b"hermes.target-bind:lineage-root\0"
-_MAX_LINEAGE_DEPTH = 100
 
 # A /reload-mcp notice row (gateway/run_turn.py writes it untyped in v0.23.5): only its exact text counts.
 _MCP_RELOAD_NOTICE_DISPLAY_KIND = "mcp_reload_notice"
@@ -40,10 +32,22 @@ _MCP_RELOAD_NOTICE_RE = re.compile(
     r"\[IMPORTANT: MCP servers have been reloaded\. .*"
     r"The tool list for this conversation has been updated accordingly\.\]", re.DOTALL)
 _DELIVERY_KINDS = ("async_delegation_complete", "hidden")
-_TAIL_ROWS = 200
 
-_locks_guard = threading.Lock()
-_locks: dict[str, threading.Lock] = {}
+
+def _stale_errors() -> tuple[type[BaseException], ...]:
+    from persistence import PermanentStoreError, StoreReplaced
+    from persistence.conversation.lineage import TargetBindLineageError
+
+    return StoreReplaced, PermanentStoreError, TargetBindLineageError
+
+
+@contextmanager
+def _binding_stale_on_store_refusal() -> Iterator[None]:
+    """A store that was replaced, is read-only or holds no resolvable lineage proves no binding."""
+    try:
+        yield
+    except _stale_errors() as exc:
+        raise ValueError("canonical_binding_stale") from exc
 
 
 def path_identity(path: Optional[Path]) -> Optional[tuple[int, int]]:
@@ -69,34 +73,26 @@ def store_path(store: Any) -> Optional[Path]:
 
 
 def opened_file_identity(store: Any) -> Optional[tuple[int, int]]:
-    """The (device, inode) of the file ``store`` opened. Read from the SQLite holder when it records
-    one (the storage interface does not expose it: interface request), else the path's identity now."""
+    """``SQLiteStore.opened_file_identity`` of the store behind the handle; None when it cannot be read
+    (no SQLite store behind it, or a closed handle). The persistence handle does not forward the name
+    (it is not in the store protocol), so it is read on the bound store."""
     try:
-        holder = store._bound_store().holder(reacquire=False)
-        recorded = getattr(holder, "_db_file_identity", None)
-        if isinstance(recorded, tuple) and len(recorded) >= 2:
-            return int(recorded[0]), int(recorded[1])
-    except Exception:  # health: allow BLE001 -- fall back to the path's identity
-        pass
-    return path_identity(store_path(store))
-
-
-def _lock_for(path: Optional[Path]) -> threading.Lock:
-    key = str(Path(path).resolve()) if path is not None else ""
-    with _locks_guard:
-        return _locks.setdefault(key, threading.Lock())
+        bound = store._bound_store() if hasattr(store, "_bound_store") else store
+        identity = bound.opened_file_identity
+    except Exception:  # health: allow BLE001 -- unreadable identity proves nothing
+        return None
+    return (int(identity[0]), int(identity[1])) if identity else None
 
 
 class CanonicalMeta:
-    """``state_meta`` reads and the once-only / compare-and-set writes the receipt coordinator needs,
-    over one writable store handle. Writes are guarded on the proven file: a ``proven_db_identity``
-    that no longer names the file at ``proven_db_path`` (or the file this handle opened) refuses."""
+    """``state_meta`` reads and the once-only / compare-and-set writes the receipt coordinator needs, over
+    one writable store handle. A write given ``proven_db_identity`` is refused (``canonical_binding_stale``)
+    unless the store opened exactly that file and the path still names it."""
 
     def __init__(self, store: Any) -> None:
         self._store = store
         self.db_path = store_path(store)
         self.read_only = bool(getattr(store, "read_only", True))
-        self._lock = _lock_for(self.db_path)
 
     @property
     def store(self) -> Any:
@@ -110,50 +106,23 @@ class CanonicalMeta:
             return []
         return [(entry.key, entry.value) for entry in self._store.state_meta.list_prefix(prefix)]
 
-    def _require_proven(self, proven_db_path: Any, proven_db_identity: Any) -> None:
-        if proven_db_identity is None:
-            return
-        if (path_identity(Path(proven_db_path)) != proven_db_identity
-                or opened_file_identity(self._store) != proven_db_identity):
-            raise ValueError("canonical_binding_stale")
-
-    @contextmanager
-    def _write(self, proven_db_path: Any, proven_db_identity: Any) -> Iterator[None]:
-        if self.read_only:
-            raise ValueError("canonical_binding_stale")
-        with self._lock:
-            self._require_proven(proven_db_path, proven_db_identity)
-            yield
-
     def claim_meta_once(self, key: str, value: str, *, proven_db_path: Any = None,
                         proven_db_identity: Any = None) -> bool:
         """Write ``key`` only when it holds nothing; True when this call wrote it."""
-        with self._write(proven_db_path, proven_db_identity):
-            if self._store.state_meta.get(key) is not None:
-                return False
-            self._store.state_meta.set(key, value)
-            return True
+        with _binding_stale_on_store_refusal():
+            return self._store.state_meta.claim_once(key, value, file_identity=proven_db_identity)
 
     def claim_meta_all_once(self, items: Iterable[tuple[str, str]], *, proven_db_path: Any = None,
                             proven_db_identity: Any = None) -> bool:
-        """Write every ``(key, value)`` only when none holds anything; True when this call wrote them.
-        In order, under the lock, but not one transaction: a crash between writes leaves a prefix."""
-        items = list(items)
-        with self._write(proven_db_path, proven_db_identity):
-            if any(self._store.state_meta.get(key) is not None for key, _value in items):
-                return False
-            for key, value in items:
-                self._store.state_meta.set(key, value)
-            return True
+        """Write every ``(key, value)`` only when none holds anything, in one transaction."""
+        with _binding_stale_on_store_refusal():
+            return self._store.state_meta.claim_all_once(list(items), file_identity=proven_db_identity)
 
     def compare_and_set_meta(self, key: str, expected: str, value: str, *, proven_db_path: Any = None,
                              proven_db_identity: Any = None) -> bool:
         """Replace ``key`` with ``value`` only while it holds exactly ``expected``."""
-        with self._write(proven_db_path, proven_db_identity):
-            if self._store.state_meta.get(key) != expected:
-                return False
-            self._store.state_meta.set(key, value)
-            return True
+        with _binding_stale_on_store_refusal():
+            return self._store.state_meta.compare_and_set(key, expected, value, file_identity=proven_db_identity)
 
 
 @contextmanager
@@ -175,56 +144,22 @@ def session_is_open_tip(store: Any, session_id: str) -> bool:
 
 
 def lineage_root(store: Any, session_id: str) -> str:
-    """The session's parent-chain root, or ValueError for a session the store does not hold or a chain
-    that is cyclic or deeper than the target-bind store would walk."""
-    current, seen = session_id, set()
-    for _ in range(_MAX_LINEAGE_DEPTH):
-        if current in seen:
-            raise ValueError("canonical_binding_stale")
-        seen.add(current)
-        record = store.sessions.get(current)
-        if record is None:
-            raise ValueError("canonical_binding_stale")
-        parent = getattr(record, "parent_session_id", None)
-        if parent is None:
-            return str(current)
-        if not isinstance(parent, str) or not parent:
-            raise ValueError("canonical_binding_stale")
-        current = parent
-    raise ValueError("canonical_binding_stale")
+    """The session's target-bind lineage root; ``canonical_binding_stale`` for a chain that does not
+    resolve (missing session, malformed parent, cycle, too deep)."""
+    with _binding_stale_on_store_refusal():
+        return str(store.lineage.target_bind_root(session_id))
 
 
 def lineage_root_digest(root_id: str) -> str:
-    """Commit to the resolved root without disclosing it (the target-bind store's digest)."""
-    return "sha256:" + hashlib.sha256(LINEAGE_ROOT_DIGEST_DOMAIN + root_id.encode("utf-8")).hexdigest()
+    """The target-bind digest of a resolved root id (the storage layer's own domain and function)."""
+    from persistence.conversation.lineage import target_bind_root_digest
 
-
-def _tail(store: Any, session_id: str) -> list[dict[str, Any]]:
-    """The active rows after the newest assistant/tool row, as wire rows, ``session_meta`` and ``system``
-    rows aside (bookkeeping the model never sees)."""
-    from persistence.conversation.messages import TranscriptRead
-
-    rows = [row.as_wire_row() for row in store.messages.read_transcript(
-        session_id, TranscriptRead(latest=True, limit=_TAIL_ROWS))]
-    rows = [row for row in rows if row.get("role") not in ("session_meta", "system")]
-    tail: list[dict[str, Any]] = []
-    for row in reversed(rows):
-        if row.get("role") in ("assistant", "tool"):
-            break
-        tail.append(row)
-    return list(reversed(tail))
+    return target_bind_root_digest(root_id)
 
 
 def latest_conversation_role(store: Any, session_id: str) -> Optional[str]:
     """Role of the newest active user/assistant/tool row, or None."""
-    from persistence.conversation.messages import TranscriptRead
-
-    rows = [row.as_wire_row() for row in store.messages.read_transcript(
-        session_id, TranscriptRead(latest=True, limit=_TAIL_ROWS))]
-    for row in reversed(rows):
-        if row.get("role") not in ("session_meta", "system"):
-            return row.get("role")
-    return None
+    return store.messages.latest_conversation_role(session_id)
 
 
 def _is_reload_notice(row: dict[str, Any]) -> bool:
@@ -236,7 +171,8 @@ def _is_reload_notice(row: dict[str, Any]) -> bool:
 
 
 def is_handoff_notice(row: dict[str, Any]) -> bool:
-    """A session-rotation handoff notice (gateway/session_rotation.py): no principal's message."""
+    """A session-rotation handoff notice (gateway/session_rotation.py): no principal's message. The storage
+    layer has no such kind yet, so the gateway judges it."""
     from gateway.session_rotation import HANDOFF_DISPLAY_KIND, HANDOFF_METADATA
 
     metadata = row.get("display_metadata")
@@ -245,9 +181,10 @@ def is_handoff_notice(row: dict[str, Any]) -> bool:
 
 
 def open_user_tail_is_delivery_only(store: Any, session_id: str) -> bool:
-    """True when the open user tail holds only recorded delegation deliveries, /reload-mcp notices and
+    """True when the open user tail (``messages.open_user_tail``: every active row after the newest
+    assistant or tool row) holds only recorded delegation deliveries, /reload-mcp notices and
     session-rotation handoff notices: no principal's message, so the history is not unanswered."""
-    tail = _tail(store, session_id)
+    tail = [row.as_wire_row() for row in store.messages.open_user_tail(session_id)]
 
     def delivery(row: dict[str, Any]) -> bool:
         metadata = row.get("display_metadata")
