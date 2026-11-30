@@ -66,22 +66,21 @@ def _admitted_turn_request_id() -> Optional[str]:
 
 
 def _lineage_root_digest(session_id: str) -> Optional[str]:
-    """The digest the session's target-bind receipt commits to: its durable lineage root, resolved by the
-    target-bind store itself so the two cannot disagree. None when there is no session, or the store cannot
-    resolve one root (unreadable, session absent, malformed ancestry)."""
+    """The digest the session's target-bind receipt commits to: its durable lineage root, resolved and
+    digested by the same functions the canonical identity route uses (gateway.canonical_store), so the
+    two cannot disagree. None when there is no session, or the store cannot resolve one root
+    (unreadable, session absent, malformed ancestry)."""
     if not session_id:
         return None
     try:
-        # The target-bind store owns both the root resolution and the digest domain; on a build
-        # without it (the v0.23.5 storage interface has no target-bind store yet) no digest is made up.
-        from hermes_state_target_bind import _lineage_root_digest as _digest, _resolve_lineage_root
-    except ImportError:
-        return None
-    try:
-        from hermes_state import SessionDB
+        from gateway.canonical_store import lineage_root, lineage_root_digest, open_reader
+        from persistence_assembly import profile_scope, store_location
 
-        with SessionDB(read_only=True) as db, db._read_ctx() as conn:
-            return _digest(_resolve_lineage_root(conn, session_id))
+        path = store_location(profile_scope())
+        if path is None or not path.is_file():
+            return None
+        with open_reader(path) as store:
+            return lineage_root_digest(lineage_root(store, session_id))
     except Exception:
         logger.debug("MCP call provenance: lineage root lookup failed for %r", session_id, exc_info=True)
         return None

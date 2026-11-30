@@ -1458,6 +1458,25 @@ class SessionStore(
         with self._lock:
             return self._entry_locked(session_key)
 
+    def lookup_by_session_key_existing(self, session_key: str) -> Optional[SessionEntry]:
+        """The entry for an exact key, read as it stands: never created, recovered, pruned or saved.
+
+        A store nothing has loaded yet answers None (a clean restart loads its routing index on the
+        first ordinary inbound or crash recovery, which this reader must never run), so a canonical
+        event arriving first is refused stale until then. A loaded store answers the same entry object
+        for the same key, which the canonical callers' identity re-checks rely on."""
+        if not isinstance(session_key, str) or not session_key:
+            return None
+        with self._lock:
+            if not self._loaded:
+                return None
+            return self._entries.get(session_key)
+
+    def _should_reset(self, entry: SessionEntry, source: SessionSource) -> Optional[str]:
+        """The current explicit-reset reason for an existing route (suspension), if any; time never
+        replaces a routed conversation in v0.23.5 (its idle/daily reset policy is retired)."""
+        return self._route_reset_reason(entry)
+
     def peek_session_id(self, session_key: str) -> Optional[str]:
         """Lock-held accessor for the key -> session_id mapping (None if unknown)."""
         if not session_key:

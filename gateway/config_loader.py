@@ -522,19 +522,22 @@ def read_yaml_layers(home: Path) -> dict:
     return managed_scope.apply_managed_overlay(yaml_cfg)
 
 
-def load_yaml_layer(home: Path, gw_data: dict) -> None:
-    """Overlay YAML and retract missing bridge-owned settings only after a successful load."""
+def load_yaml_layer(home: Path, gw_data: dict) -> dict:
+    """Overlay YAML and retract missing bridge-owned settings only after a successful load. Returns the
+    merged YAML layer it read (``{}`` for none), so a caller needing another key of the same layer reads
+    it from here rather than reading the files a second time."""
     from gateway.platforms._shared import yaml_env_refresh
 
     with yaml_env_refresh():
-        _load_yaml_layer(home, gw_data)
+        return _load_yaml_layer(home, gw_data)
 
 
-def _load_yaml_layer(home: Path, gw_data: dict) -> None:
-    """Overlay ``read_yaml_layers`` onto *gw_data* in place. Raises on any failure (caller warns + falls back)."""
+def _load_yaml_layer(home: Path, gw_data: dict) -> dict:
+    """Overlay ``read_yaml_layers`` onto *gw_data* in place and return it. Raises on any failure (caller
+    warns + falls back)."""
     yaml_cfg = read_yaml_layers(home)
     if not yaml_cfg:
-        return
+        return {}
 
     gateway_section = yaml_cfg.get("gateway")
     bridge_toplevel_keys(yaml_cfg, gateway_section, gw_data)
@@ -573,6 +576,7 @@ def _load_yaml_layer(home: Path, gw_data: dict) -> None:
     apply_plugin_yaml_hooks(yaml_cfg, gateway_platforms, platforms_data, registry,
                             warned=warned, authored=authored, managed_extra=managed_extra, entries=entries)
     bridge_core_env_settings(yaml_cfg, platforms_data)
+    return yaml_cfg
 
 
 def load_gateway_config_file(gateway_config_file: str):

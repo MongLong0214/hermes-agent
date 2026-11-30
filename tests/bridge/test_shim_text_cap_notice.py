@@ -164,17 +164,16 @@ def gw(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: user_home)
     monkeypatch.setenv("HERMES_HOME", str(home))
     override = set_hermes_home_override(home)
-    monkeypatch.setattr("hermes_state.DEFAULT_DB_PATH", home / "state.db")
-    import hermes_state
+    from persistence_assembly import profile_scope, store_location  # v0.23.5
     from hermes_cli.config import get_config_path
 
-    for path in (get_config_path(), hermes_state._default_db_path()):
+    for path in (get_config_path(), store_location(profile_scope())):
         if _is_live(path) or not path.resolve().is_relative_to(home.resolve()):
             pytest.fail(f"a resolver names a path outside the test's tmp home: {path}")
     runner = GatewayRunner(GatewayConfig(sessions_dir=home / "sessions"))
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="chat", chat_type="dm", user_id="user")
     entry_ = runner.session_store.get_or_create_session(source)
-    db = runner.session_store._db
+    db = runner.session_store._persistence_for_key(entry_.session_key)  # v0.23.5 store handle
     binding = CanonicalSurfaceBinding(
         name="canonical", session_key=entry_.session_key, session_id=entry_.session_id,
         telegram_chat_id="chat", telegram_chat_type="dm", telegram_user_id="user",
@@ -448,13 +447,15 @@ def _refuse_every_store(gw, monkeypatch):
     """The state.db refuses the kept answer, and the local fallback has no space for it."""
     from gateway import canonical_answer_fallback
 
-    original = gw.db.claim_meta_once
+    # v0.23.5: the receipt writes go through gateway.canonical_store.CanonicalMeta over the store handle.
+    from gateway.canonical_store import CanonicalMeta
+    original = CanonicalMeta.claim_meta_once
 
-    def claim(key, *args, **kwargs):
+    def claim(self, key, *args, **kwargs):
         if key.startswith("canonical-answer-kept:"):
             raise sqlite3.OperationalError("database is locked")
-        return original(key, *args, **kwargs)
-    monkeypatch.setattr(gw.db, "claim_meta_once", claim)
+        return original(self, key, *args, **kwargs)
+    monkeypatch.setattr(CanonicalMeta, "claim_meta_once", claim)
 
     def no_space(*_args, **_kwargs):
         raise OSError(28, "No space left on device")

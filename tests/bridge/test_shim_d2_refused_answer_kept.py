@@ -157,17 +157,16 @@ def gw(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: user_home)
     monkeypatch.setenv("HERMES_HOME", str(home))
     override = set_hermes_home_override(home)
-    monkeypatch.setattr("hermes_state.DEFAULT_DB_PATH", home / "state.db")
-    import hermes_state
+    from persistence_assembly import profile_scope, store_location  # v0.23.5
     from hermes_cli.config import get_config_path
 
-    for path in (get_config_path(), hermes_state._default_db_path()):
+    for path in (get_config_path(), store_location(profile_scope())):
         if _is_live(path) or not path.resolve().is_relative_to(home.resolve()):
             pytest.fail(f"a resolver names a path outside the test's tmp home: {path}")
     runner = GatewayRunner(GatewayConfig(sessions_dir=home / "sessions"))
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="chat", chat_type="dm", user_id="user")
     entry_ = runner.session_store.get_or_create_session(source)
-    db = runner.session_store._db
+    db = runner.session_store._persistence_for_key(entry_.session_key)  # v0.23.5 store handle
     binding = CanonicalSurfaceBinding(
         name="canonical", session_key=entry_.session_key, session_id=entry_.session_id,
         telegram_chat_id="chat", telegram_chat_type="dm", telegram_user_id="user",
@@ -417,21 +416,23 @@ def _no_fallback(*_args, **_kwargs):
 
 @pytest.mark.parametrize("how", ["store_refuses", "store_reads_back_other_bytes", "fallback_reads_back_other"])
 def test_a_bound_answer_that_did_not_read_back_is_reported_not_kept(gw, shim, monkeypatch, how):
-    claim, get = gw.db.claim_meta_once, gw.db.get_meta
+    # v0.23.5: the receipt writes go through gateway.canonical_store.CanonicalMeta over the store handle.
+    from gateway.canonical_store import CanonicalMeta
+    claim, get = CanonicalMeta.claim_meta_once, CanonicalMeta.get_meta
 
-    def claim_meta_once(key, *args, **kwargs):
+    def claim_meta_once(self, key, *args, **kwargs):
         if key.startswith("canonical-answer-kept:") and how in ("store_refuses", "fallback_reads_back_other"):
             raise sqlite3.OperationalError("database is locked")
-        return claim(key, *args, **kwargs)
+        return claim(self, key, *args, **kwargs)
 
-    def get_meta(key, *args, **kwargs):
-        value = get(key, *args, **kwargs)
+    def get_meta(self, key, *args, **kwargs):
+        value = get(self, key, *args, **kwargs)
         if key.startswith("canonical-answer-kept:") and how == "store_reads_back_other_bytes" and value:
             return value.replace(FINAL, "another answer")
         return value
 
-    monkeypatch.setattr(gw.db, "claim_meta_once", claim_meta_once)
-    monkeypatch.setattr(gw.db, "get_meta", get_meta)
+    monkeypatch.setattr(CanonicalMeta, "claim_meta_once", claim_meta_once)
+    monkeypatch.setattr(CanonicalMeta, "get_meta", get_meta)
     if how == "fallback_reads_back_other":
         # The file is written, but what a replay reads first for the event is another claim's record.
         monkeypatch.setattr(canonical_answer_fallback, "kept_for", lambda home, digest: [("0" * 32, b"{}")])
