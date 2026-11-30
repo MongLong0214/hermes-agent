@@ -36,9 +36,10 @@ original out of WAL mode (the switch fails while any other connection is open, w
 exclusivity proof); an abort before the page copy puts WAL mode back, so the original is logically
 unchanged. A kill during the page copy leaves a hot rollback journal: the next opener of any build
 rolls the original back (this build's conversion does it first, then starts over), so after any
-interruption the store is either the original or the verified converted store. The copy an interrupted
-attempt left beside the original is removed once the next attempt's snapshot is verified (the original
-it copies is still the store), so at most one pre-conversion copy is ever kept. The conversion record
+interruption the store is either the original or the verified converted store. A pre-conversion copy an
+interrupted attempt left is removed by the next attempt only when it is the same database as that
+attempt's verified snapshot (every page byte-equal but the header's write counter), so a retry keeps one
+copy; any copy holding something else is kept. The conversion record
 is the ``state_meta`` key :data:`CONVERSION_META_KEY` on the converted store.
 
 Size: a store larger than :data:`CONVERSION_MAX_BYTES` (main file plus WAL) is refused before
@@ -77,8 +78,7 @@ CONVERSION_META_KEY = "state_db_conversion:fork1030"
 STAGING_PREFIX = ".state.db.convert-"
 PRE_CONVERSION_INFIX = ".pre-1033-conversion-"
 # Room for the snapshot (kept as the pre-conversion copy), the target (rows plus its rebuilt indexes) and the
-# in-place page copy's rollback journal (the original's overwritten pages), as multiples of the store. An
-# earlier attempt's copy counts as free: it is removed before the target is built.
+# in-place page copy's rollback journal (the original's overwritten pages), as multiples of the store.
 _FREE_SPACE_FACTOR = 4
 _SNAPSHOT_ATTEMPTS = 3
 # The largest store (main file plus WAL) this build converts: the size a conversion was measured to
@@ -261,31 +261,66 @@ def _source_fingerprint_paths(db_path: Path) -> list:
     return [Path(f"{db_path}{suffix}") for suffix in ("", "-wal", "-shm", "-journal")]
 
 
-def _require_space(db_path: Path, reclaimable: int = 0) -> None:
+def _require_space(db_path: Path, multiple: int = _FREE_SPACE_FACTOR) -> None:
     size = sum(p.stat().st_size for p in _source_fingerprint_paths(db_path)[:2] if p.exists())
     free = shutil.disk_usage(db_path.parent).free
-    # The snapshot is taken while the earlier copies still stand; the rest is built after they are gone.
-    needed = max(size, _FREE_SPACE_FACTOR * size - reclaimable)
-    if free < needed:
+    if free < multiple * size:
         raise ConversionError(
-            f"not enough free disk space to convert {db_path}: {free} bytes free, {needed} needed (snapshot, "
-            f"converted copy and the swap's rollback journal, less {reclaimable} bytes of earlier attempts' copies)")
+            f"not enough free disk space to convert {db_path}: {free} bytes free, {multiple * size} needed "
+            "(snapshot, converted copy and the swap's rollback journal)")
 
 
 def _pre_conversion_copies(db_path: Path) -> list:
-    return sorted(p for p in db_path.parent.glob(f"{db_path.name}{PRE_CONVERSION_INFIX}*") if p.is_file())
+    """Files named exactly as this conversion names its copy (``<store><infix><UTC stamp>``)."""
+    name = re.compile(re.escape(f"{db_path.name}{PRE_CONVERSION_INFIX}") + r"\d{8}T\d{6}Z")
+    return sorted(p for p in db_path.parent.glob(f"{db_path.name}{PRE_CONVERSION_INFIX}*")
+                  if name.fullmatch(p.name) and p.is_file())
 
 
-def _remove_earlier_copies(db_path: Path, copies: list) -> None:
-    """Copies interrupted attempts left beside the store. Called once the store has proven to be the
-    fork's original again (any page copy rolled back) and this attempt's snapshot of it is verified."""
+# The file change counter and its version-valid-for copy: how often the file was written, not what it
+# holds. Two snapshots of one database differ there and nowhere else (measured across a killed swap).
+_WRITE_COUNTER_BYTES = (slice(24, 28), slice(92, 96))
+_COMPARE_CHUNK = 1 << 20
+
+
+def _same_database(copy: Path, snapshot: Path) -> bool:
+    """Whether *copy* is *snapshot*'s database: equal size and every byte equal outside the write counter."""
+    try:
+        if copy.stat().st_size != snapshot.stat().st_size:
+            return False
+        with open(copy, "rb") as left, open(snapshot, "rb") as right:
+            head_left, head_right = bytearray(left.read(100)), bytearray(right.read(100))
+            for field in _WRITE_COUNTER_BYTES:
+                head_left[field] = head_right[field]
+            if head_left != head_right:
+                return False
+            while True:
+                chunk = left.read(_COMPARE_CHUNK)
+                if chunk != right.read(_COMPARE_CHUNK):
+                    return False
+                if not chunk:
+                    return True
+                _renew()
+    except OSError:
+        return False
+
+
+def _remove_copies_of(snapshot: Path, copies: list, db_path: Path) -> None:
+    """Remove the earlier attempts' copies that are *snapshot*'s database (this attempt's verified copy of
+    the store): this attempt keeps its own. A copy that differs holds something the store does not (a
+    conversion that finished before an older file was put back) and is kept."""
+    removed = False
     for copy in copies:
+        if not _same_database(copy, snapshot):
+            logger.warning("kept %s: it is not the database being converted now", copy)
+            continue
         try:
             copy.unlink(missing_ok=True)
         except OSError as exc:
             raise ConversionError(f"could not remove {copy}, an earlier attempt's pre-conversion copy ({exc}); "
                                   "the store was not changed") from exc
-    if copies:
+        removed = True
+    if removed:
         _fsync_dir(db_path.parent)
 
 
@@ -792,9 +827,10 @@ def convert_fork_store(db_path) -> ConversionReport:
             raise IncompatibleSchemaError(
                 cause=SCHEMA_CAUSE_FENCE_GENERATION_MISMATCH, expected_generation=STORED_SCHEMA_VERSION,
                 actual_generation=lineage.stored, detail="the store changed shape before its conversion")
-        # The original is back and still the fork's: a copy an earlier attempt left is a copy of it.
+        # With an earlier attempt's copy beside the store, only the snapshot's room is required up front:
+        # the rest is checked once the copies that are this store's database are gone.
         earlier_copies = _pre_conversion_copies(db_path)
-        _require_space(db_path, sum(p.stat().st_size for p in earlier_copies))
+        _require_space(db_path, 1 if earlier_copies else _FREE_SPACE_FACTOR)
         _remove_stale_staging(db_path.parent)
         staging = db_path.parent / f"{STAGING_PREFIX}{os.getpid()}-{secrets.token_hex(4)}"
         staging.mkdir(mode=0o700)
@@ -805,7 +841,9 @@ def convert_fork_store(db_path) -> ConversionReport:
             baseline = _snapshot(source, snapshot)
             _renew.force()
             _verify_snapshot(snapshot)
-            _remove_earlier_copies(db_path, earlier_copies)
+            if earlier_copies:
+                _remove_copies_of(snapshot, earlier_copies, db_path)
+                _require_space(db_path, _FREE_SPACE_FACTOR - 1)  # the snapshot stands; a kept copy is not free
             report.source_stamp = FORK_STORED_SCHEMA_VERSION
             _renew.force()
             _build_and_copy(target, snapshot, report)

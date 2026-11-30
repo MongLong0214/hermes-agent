@@ -16,6 +16,7 @@ exclusive SQLite lock from the final checks to the end, so:
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -269,6 +270,26 @@ def test_two_kills_during_the_page_copy_then_a_recovery_keep_one_pre_conversion_
     assert lineage_view(fork_db, like=before) == before
     [copy] = _copies(fork_db)
     assert lineage_view(copy) == before
+
+
+def test_an_earlier_copy_that_is_not_the_store_being_converted_is_kept(fork_db):
+    """A conversion finished, the store was used, then a 1030 file was put back: the earlier conversion's
+    copy holds what the store being converted now lacks, so it survives this conversion."""
+    earlier = fork_db.with_name(f"{fork_db.name}.pre-1033-conversion-20261101T000000Z")
+    shutil.copy2(fork_db, earlier)
+    old = connect_as(earlier, FORK_STAMP)
+    try:
+        old.execute("UPDATE sessions SET title = 'only in the earlier copy' WHERE id = 'lin-c2'")
+    finally:
+        old.close()
+    kept = file_fingerprint(earlier)
+
+    _open_writable(fork_db)
+
+    assert stored(fork_db) == CURRENT_STAMP
+    assert earlier.exists() and file_fingerprint(earlier) == kept
+    assert read_ro(earlier, "SELECT title FROM sessions WHERE id = 'lin-c2'") == [("only in the earlier copy",)]
+    assert len(_copies(fork_db)) == 2  # the kept copy and this conversion's own
 
 
 # ── (c) the supported size bound ──
