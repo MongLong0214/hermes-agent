@@ -18,13 +18,14 @@ from persistence.sqlite._state.holders import foreign_state_db_holders, in_proce
 from persistence.sqlite._state.repair import _release_auto_maintenance_lock, _try_acquire_auto_maintenance_lock
 
 from .._backend import translated
+from .._fence import advance_lineage_stamp
 from .._holder import StoreHolder
 from .._schema import (
     _FTS_TRASH_PREFIX, _db_has_legacy_inline_fts, _db_needs_fts_storage_upgrade, _delete_meta, _drop_fts_triggers,
     _ensure_fts_schema, _fts_external_index_empty_with_messages, _has_fts_trash, _meta_row, _present_fts_tables,
 )
 from .._schema_ddl import (
-    FTS_SQL, FTS_STORAGE_VERSION, FTS_TOOL_CONTENT_PREFIX_CHARS, FTS_TRIGRAM_SQL, SCHEMA_VERSION, fts_layout_current,
+    FTS_SQL, FTS_STORAGE_VERSION, FTS_TOOL_CONTENT_PREFIX_CHARS, FTS_TRIGRAM_SQL, fts_layout_current,
     fts_layout_drift,
 )
 from ..conversation._store.search import (
@@ -549,7 +550,8 @@ class _FtsStorageOptimizer:
         if current:
             holder.set_meta("fts_storage_version", str(FTS_STORAGE_VERSION), cursor=conn)
         _delete_meta(conn, "fts_optimize_available")
-        conn.execute("UPDATE schema_version SET version = ? WHERE version < ?", (SCHEMA_VERSION, SCHEMA_VERSION))
+        # Forward only, on the fenced lineage (a plain stamp on a fenced store would read as upstream's).
+        advance_lineage_stamp(conn.cursor())
         return None
 
     def optimize_fts_storage(

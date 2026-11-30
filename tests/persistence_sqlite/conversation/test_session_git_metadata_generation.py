@@ -6,6 +6,7 @@ import sqlite3
 import threading
 
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._fence import STORED_SCHEMA_VERSION  # this build stamps every store it writes 1000 + SCHEMA_VERSION
 from persistence.sqlite._schema_ddl import SCHEMA_VERSION
 from persistence.sqlite.conversation._store.sessions import (
     create_session, get_session, list_sessions_rich, publish_session_git_metadata, update_session_cwd,
@@ -245,7 +246,7 @@ def test_legacy_sessions_table_reconciles_generation_column(tmp_path):
         assert "git_metadata_generation" in columns
         assert reopened._read_one(
             "SELECT version FROM schema_version"
-        )[0] == SCHEMA_VERSION
+        )[0] == STORED_SCHEMA_VERSION
         create_session(reopened, "session", "desktop", cwd="/repo")
         assert update_session_cwd(reopened, "session", "/repo") == 1
     finally:

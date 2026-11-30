@@ -3,6 +3,9 @@ the contract suites' two scopes, and a registry left empty after every test."""
 
 from __future__ import annotations
 
+import contextlib
+import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -51,3 +54,27 @@ def backend(scope_a, scope_b):
 def _empty_registry():
     yield
     _registry.close_all()
+
+
+@pytest.fixture(autouse=True)
+def _test_raw_connections_write_as_this_build(request, monkeypatch):
+    """Every store this build opens is fenced at its generation, so a raw ``sqlite3.connect`` a test opens
+    to seed or corrupt a store stands in for this build's own writer and carries its fence function.
+    Only connections opened from test code get it: a production raw writer that forgets the function
+    still fails here as it would in use. The fence tests write raw at other generations themselves."""
+    if request.module.__name__.startswith("tests.persistence_sqlite.fence."):
+        yield
+        return
+    from persistence.sqlite._fence import register_turn_fence_generation
+
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        if sys._getframe(1).f_globals.get("__name__", "").startswith("tests."):
+            with contextlib.suppress(AttributeError, sqlite3.Error):
+                register_turn_fence_generation(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    yield

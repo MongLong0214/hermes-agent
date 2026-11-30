@@ -609,8 +609,11 @@ def _connect_repair_durable(db_path: Path, *, timeout: float = 5.0) -> sqlite3.C
     process holds on it (sqlite.org/howtocorrupt §2.2) and lets an external writer commit mid-repair (#63386).
     """
     from hermes_cli.sqlite_safe_read import connect_tracked
+    from persistence.sqlite._fence import register_turn_fence_generation
 
     conn = connect_tracked(db_path, tracking_path=db_path, timeout=timeout, isolation_level=None)
+    # Repair rewrites rows of this build's fenced store (and of its snapshots): its generation, never none.
+    register_turn_fence_generation(conn)
     _reapply_durability_barriers(conn)
     return conn
 
@@ -834,7 +837,14 @@ def _db_opens_cleanly(db_path: Path) -> Optional[str]:
 
     See #50502.
     """
+    from persistence.sqlite._fence import schema_incompatibility_verdict
     from persistence.sqlite._schema import _is_fts5_unavailable_error, retired_cjk_index_present
+
+    # A store this build does not write as it stands (the previous build's 1030 store included) is not
+    # probed: its fences would refuse the rolled-back write, and that refusal is not damage. The
+    # verdict names the lineage, so doctor reports it as unchecked rather than as corruption.
+    if verdict := schema_incompatibility_verdict(db_path):
+        return verdict
     # ── Strategy 0.5: rebuild stale B-tree indexes (#63386) ── PRAGMA integrity_check can report "wrong #
     # of entries in index" when a B-tree index (e.g. idx_sessions_handoff_state) falls out of sync with its
     # base table. REINDEX rewrites the index b-tree from the canonical table rows using the existing index
@@ -944,6 +954,13 @@ def repair_state_db_schema(db_path: Path, *, backup: bool = True) -> dict[str, A
     db_path = Path(db_path)
     if not db_path.exists():
         report["error"] = f"{db_path} does not exist"
+        return report
+    # A store this build does not write as it stands is healthy for the build that wrote it: no
+    # surgery, no backup, no fence stripped (the repair ladder rebuilds tables and their triggers).
+    from persistence.sqlite._fence import schema_incompatibility_verdict
+
+    if verdict := schema_incompatibility_verdict(db_path):
+        report["error"] = f"{verdict} No repair was attempted."
         return report
     # Cross-restart cap: the in-memory claim bounds one process, but unhealable b-tree damage used to re-run
     # surgery + a fresh backup on EVERY restart.

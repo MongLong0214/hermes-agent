@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._fence import STORED_SCHEMA_VERSION  # this build stamps every store it writes 1000 + SCHEMA_VERSION
 from persistence.sqlite._schema_ddl import SCHEMA_VERSION
 from persistence.sqlite.admin._maintenance import _FtsStorageOptimizer
 from persistence.sqlite.conversation._store.messages import append_message
@@ -140,7 +141,7 @@ def test_v29_install_purges_child_rows_on_upgrade(tmp_path):
         assert _trigram_rowids(migrated) == {ids["root"], ids["cont"]}
         assert migrated._conn.execute(
             "SELECT version FROM schema_version"
-        ).fetchone()[0] == SCHEMA_VERSION
+        ).fetchone()[0] == STORED_SCHEMA_VERSION
         migrated._conn.execute(
             "INSERT INTO messages_fts_trigram(messages_fts_trigram) VALUES('integrity-check')"
         )

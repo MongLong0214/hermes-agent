@@ -22,6 +22,7 @@ from persistence.sqlite._state.dbfile import _connect_tracked_db
 from persistence.core.admin import BROWSE_RECONCILE_BUDGET_S, BROWSE_RECONCILE_PURPOSE
 from persistence.core.errors import CorruptStoreError, DeclarativeDrift
 
+from .._fence import refuse_unadmitted_lineage, schema_incompatibility_verdict
 from .._schema import apply_declared_schema, declared_schema_drift, schema_read_probe_statements
 
 # Main's logger name for reconciliation warnings.
@@ -76,6 +77,11 @@ def _reconcile_locked(path, backup, report):
 
     if _live_writer_holds_db(path):
         raise RuntimeError('a live writer still holds state.db; stop it and retry')
+    # A store this build does not write as it stands (another build's lineage, the previous build's
+    # 1030 store before its conversion) is never reconciled: the additive DDL would strip nothing,
+    # but it is not this build's DDL to write. Raised as RuntimeError so the report names it.
+    if verdict := schema_incompatibility_verdict(path):
+        raise RuntimeError(f'{verdict} No repair was attempted.')
     with closing(_connect_tracked_db(path.resolve().as_uri() + '?mode=ro', uri=True, tracking_path=path)) as conn:
         _require_history_tables(conn)
     if schema_drift_reason(path) is None:
@@ -436,6 +442,9 @@ def reconcile_drift_for_browse(path: Path) -> bool:
     recreating them empty would hide lost sessions."""
     from gateway.runtime_ownership import OwnershipConflict, live_runtime_owner
 
+    # A read-only browse never converts or writes a store this build does not own as it stands (the
+    # previous build's 1030 store included): refused before the first read, with nothing changed.
+    refuse_unadmitted_lineage(path)
     reason = schema_drift_reason(path)
     if reason is None:
         return False

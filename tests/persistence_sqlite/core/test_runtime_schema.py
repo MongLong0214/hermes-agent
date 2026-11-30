@@ -4,6 +4,7 @@ import sqlite3
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._fence import STORED_SCHEMA_VERSION  # this build stamps every store it writes 1000 + SCHEMA_VERSION
 from persistence.sqlite._schema_ddl import SCHEMA_VERSION
 from persistence.sqlite.authority._admission_store import admit_session_input, list_session_admissions
 from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
@@ -28,7 +29,7 @@ def test_schema_reconciles_existing_sessions_without_losing_history(tmp_path):
         assert get_session(holder, 'existing')['runtime_revision'] == 0
         assert get_session(holder, 'existing')['runtime_generation'] == 0
         assert [r['content'] for r in get_messages(holder, 'existing')] == ['retained']
-        assert holder._conn.execute('SELECT version FROM schema_version').fetchone()[0] == SCHEMA_VERSION
+        assert holder._conn.execute('SELECT version FROM schema_version').fetchone()[0] == STORED_SCHEMA_VERSION
         epoch = begin_runtime_epoch(holder, instance_id='boot')
         assert admit_session_input(holder, epoch=epoch, principal_id='human', session_id='existing', request_id='r', payload={'text': 'next'})[0]['status'] == 'queued'
         assert holder._conn.execute('PRAGMA foreign_key_check').fetchall() == []

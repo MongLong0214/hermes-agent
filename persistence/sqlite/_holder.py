@@ -63,6 +63,8 @@ from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
 
+from ._fence import refuse_unadmitted_connection, refuse_unadmitted_lineage, serialized_connection_factory
+from ._fence_admission import ForwardSchemaMigrationAdmissionError, migration_admission
 from ._schema import (
     _enter_fts_fail_open, _fts_table_probe, _init_schema, _is_fts_write_corruption_error,
     _try_incremental_merge_fts, declared_schema_drift,
@@ -458,11 +460,19 @@ class StoreHolder:
         lock (sidebar polling never contends with that profile's backend); the DB
         must exist. FTS flags are probed with SELECTs only, and the connection is
         closed on ANY probe failure (malformed schema raises DatabaseError) so a
-        leaked tracked connection cannot block the forensic backup the writable heal takes next."""
+        leaked tracked connection cannot block the forensic backup the writable heal takes next.
+        A store this build does not serve as it stands (the previous build's 1030 store included:
+        a reader never converts) is refused before the connection, with nothing written."""
+        if not any(Path(f"{self.db_path}{suffix}").exists() for suffix in ("-wal", "-journal")):
+            # No live sidecar: decided from the main file alone (no lock wait), because a mode=ro open
+            # of a WAL file without sidecars would leave new ones behind on a store it then refuses.
+            refuse_unadmitted_lineage(self.db_path, timeout=self._read_busy_timeout_s)
         for attempt in range(_READ_ONLY_IOERR_RETRY_ATTEMPTS + 1):
             try:
                 self._conn = conn = self._connect_read_only(timeout=self._read_busy_timeout_s)
                 try:
+                    # SELECTs alone, on this mode=ro connection (its own lock patience), before anything else.
+                    refuse_unadmitted_connection(conn.cursor())
                     apply_database_pragmas(conn, db_label="state.db")
                     if self._check_drift and (drift := declared_schema_drift(conn, self.db_path.parent)):
                         raise DeclarativeDrift(drift)
@@ -525,8 +535,10 @@ class StoreHolder:
         """Connect + WAL/pragma setup for a writer connection (no schema init). Short timeout:
         jittered application-level retry handles contention, not SQLite's busy handler;
         isolation_level=None: explicit BEGIN IMMEDIATE."""
+        # Serialized: every governed write runs the turn-fence UDF, a Python callback inside sqlite3_step.
         conn = _connect_tracked_db(
             str(self.db_path), check_same_thread=False, timeout=1.0, isolation_level=None,
+            factory=serialized_connection_factory(),
         )
         try:
             conn.row_factory = sqlite3.Row
@@ -547,14 +559,38 @@ class StoreHolder:
         return conn
 
     def _connect_and_init(self) -> None:
-        # Refuse before sqlite3.connect (under the startup lock) so we cannot mint
-        # a replacement WAL while a live writer still holds a deleted sidecar inode.
-        refuse_deleted_wal_generation(self.db_path)
-        # Create/tighten the main database before sqlite3.connect() so a
-        # permissive process umask can never expose a fresh profile store.
-        _secure_state_db_files(self.db_path, create_main=True)
-        self._conn = self._open_writer_conn()
-        _init_schema(self)
+        # The lineage decision comes first, with SELECTs alone on a read-only connection: DDL is never
+        # fenced, so a store this build may not write must leave this open byte-identical. The previous
+        # build's 1030 store is converted (a new file, swapped in after verification), never relabelled.
+        lineage = refuse_unadmitted_lineage(self.db_path, convert=True)
+        if lineage.migratable:
+            from ._fork_conversion import convert_fork_store
+
+            convert_fork_store(self.db_path)
+            lineage = refuse_unadmitted_lineage(self.db_path)
+        # Fencing a plain upstream store locks its build out: only while no gateway runs on it.
+        with migration_admission(self.db_path, lineage) as held:
+            self._fence_admission_held = held
+            try:
+                # Refuse before sqlite3.connect (under the startup lock) so we cannot mint
+                # a replacement WAL while a live writer still holds a deleted sidecar inode.
+                refuse_deleted_wal_generation(self.db_path)
+                # Create/tighten the main database before sqlite3.connect() so a
+                # permissive process umask can never expose a fresh profile store.
+                _secure_state_db_files(self.db_path, create_main=True)
+                self._conn = self._open_writer_conn()
+                _init_schema(self)
+            finally:
+                self._fence_admission_held = False
+
+    def _admit_fence_delta(self, current) -> None:
+        """The fence delta's re-decode under the write lock: a store that became another build's since
+        the probe is fenced only under the reservation the probe would have taken for it."""
+        if current.adoptable and not getattr(self, "_fence_admission_held", False) \
+                and self.db_path.name == "state.db":
+            raise ForwardSchemaMigrationAdmissionError(
+                stored=current.stored, lock_path=self.db_path.parent / "gateway.lock",
+                detail="it changed lineage after this open probed it")
 
     def _connect_and_init_with_lock_patience(self) -> None:
         """Open + init, waiting out a sibling's write lock with jittered patience:

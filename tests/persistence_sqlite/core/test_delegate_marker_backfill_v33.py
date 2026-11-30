@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._fence import STORED_SCHEMA_VERSION  # this build stamps every store it writes 1000 + SCHEMA_VERSION
 from persistence.sqlite._schema_ddl import SCHEMA_VERSION
 from persistence.sqlite.conversation._store.compression import get_compression_tip
 from persistence.sqlite.conversation._store.messages import append_message, resolve_resume_session_id
@@ -47,7 +48,7 @@ def test_v33_retags_unmarked_subagent_children_and_parent_resumes_itself(tmp_pat
         assert "_delegate_from" not in _config(migrated, "cont")
         assert resolve_resume_session_id(migrated, "parent") == "parent"
         assert resolve_resume_session_id(migrated, "cont-root") == "cont"
-        assert migrated._conn.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
+        assert migrated._conn.execute("SELECT version FROM schema_version").fetchone()[0] == STORED_SCHEMA_VERSION
     finally:
         migrated.close()
 

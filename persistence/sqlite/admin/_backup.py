@@ -20,6 +20,7 @@ from persistence.sqlite._state.holders import read_only_db_uri
 from hermes_cli.sqlite_safe_read import connect_tracked, read_header_bytes_preopen
 
 from .._backend import translated
+from .._fence import register_turn_fence_generation
 
 from . import _recovery
 from ._base import AdminFile
@@ -409,6 +410,7 @@ def _restore_epoch_source(src: Path, dst: Path):
         if not _safe_copy_db(src, prepared):
             raise OSError('Unable to stage a restore with a safe runtime epoch')
         with closing(sqlite3.connect(prepared)) as conn:  # health: allow HX015 -- private staging copy in a temp dir
+            register_turn_fence_generation(conn)  # the staged copy of a fenced store is written at this build's generation
             conn.execute("""CREATE TABLE IF NOT EXISTS runtime_epoch (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 epoch INTEGER NOT NULL CHECK (epoch > 0), instance_id TEXT NOT NULL)""")

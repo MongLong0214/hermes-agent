@@ -32,6 +32,9 @@ from persistence.sqlite._state.common import (
 from persistence.sqlite._state.holders import _read_proc_argv
 from storage_errors import is_fts_scoped_corruption_error, is_sqlite_lock_error
 
+from ._fence import (
+    LINEAGE_FRESH, advance_lineage_stamp, apply_fence_delta, restore_missing_fences, schema_cookie,
+)
 from ._schema_ddl import (
     DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY,
     FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
@@ -1136,9 +1139,14 @@ def _init_schema(holder: StoreHolder):
         # targets. Drop only the triggers; a future FTS5 runtime recreates them.
         _drop_fts_triggers(cursor)
 
-    row = cursor.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
-    if row is None:
-        cursor.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
+    # This build's fences on every governed table and the lineage stamp (FENCE_LINEAGE_BASE + the
+    # logical schema), in one transaction, before the data migrations: from the commit on, neither
+    # upstream nor the previous fork build can write the store. Decoded again under the write lock;
+    # the gate it returns is the logical upstream schema the migrations below start from.
+    admit = getattr(holder, "_admit_fence_delta", None)
+    lineage = apply_fence_delta(cursor, admit=admit)
+    fence_cookie = schema_cookie(cursor)
+    if lineage.lineage == LINEAGE_FRESH:
         # Store provenance so fresh vs wiped stores are distinguishable.
         # See #97568.
         now_iso = datetime.datetime.now(datetime.UTC).isoformat()
@@ -1148,13 +1156,20 @@ def _init_schema(holder: StoreHolder):
              (_MESSAGE_UID_BACKFILL_DONE, "1"),  # a fresh store has no legacy rows to backfill
              (LEGACY_REFUSAL_REPAIR_DONE, "1")],
         )
+        fts_migrations_complete = True
     else:
-        _run_data_migrations(holder, cursor, row[0], fts5_available)
+        fts_migrations_complete = _run_data_migrations(holder, cursor, lineage.gate, fts5_available)
 
     _ensure_unique_title_index(holder, cursor)
     if fts5_available:
         _init_fts(holder, cursor)
         _stamp_settled_fts_layout(holder, cursor)
+    # A heal or migration that rebuilt a governed table by hand-written DDL must not leave it unfenced.
+    restore_missing_fences(cursor, unchanged_since=fence_cookie)
+    # Advance the stamp, deliberately NOT gated on the FTS opt-in (that would block every future
+    # migration for a user who never optimizes). FTS5 unavailable is the one skip: claiming current would lie.
+    if fts_migrations_complete and fts5_available:
+        advance_lineage_stamp(cursor)
     holder._conn.commit()
     # After the commit: the repair takes its own write transaction, and only once per store.
     advance_legacy_refusal_repair(holder, holder._conn)
@@ -1185,9 +1200,10 @@ def _stamp_settled_fts_layout(holder: StoreHolder, cursor: sqlite3.Cursor) -> No
         cursor.execute(_STATE_META_UPSERT_SQL, ("fts_storage_version", str(FTS_STORAGE_VERSION)))
 
 
-def _run_data_migrations(holder: StoreHolder, cursor: sqlite3.Cursor, current_version: int, fts5_available: bool) -> None:
+def _run_data_migrations(holder: StoreHolder, cursor: sqlite3.Cursor, current_version: int, fts5_available: bool) -> bool:
     """Version-gated chain for DATA migrations only (row backfills); column additions never
-    belong here. Advances schema_version at the end unless FTS5 is unavailable."""
+    belong here. *current_version* is the logical upstream schema (the lineage base removed).
+    Returns whether the FTS migrations completed, which gates the stamp advance."""
     # Renew the lease: the chain can rewrite whole tables on large DBs.
     report_startup_progress(600.0, phase="state_db_data_migrations")
     # (v10 trigram backfill and v11 inline FTS re-index were superseded by v23 and removed.)
@@ -1286,11 +1302,9 @@ def _run_data_migrations(holder: StoreHolder, cursor: sqlite3.Cursor, current_ve
     # v32: nothing to run here. The declared tables/columns #106742 added under v31 were already
     # created by _init_schema's executescript(SCHEMA_SQL) + _reconcile_columns() before this chain;
     # the version only records that the store has them (#140315).
-    # Advance schema_version — deliberately NOT gated on the FTS opt-in (that would block
-    # every future migration for a user who never optimizes). FTS5 unavailable is the
-    # one skip: claiming current would lie.
-    if current_version < SCHEMA_VERSION and fts_migrations_complete and fts5_available:
-        cursor.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
+    # The stamp is advanced by _init_schema (advance_lineage_stamp), on the fenced lineage: a plain
+    # SCHEMA_VERSION stamp on a fenced store would read as an upstream store carrying fences.
+    return fts_migrations_complete
 
 
 def _advance_message_uid_backfill(holder: StoreHolder, cursor: sqlite3.Cursor) -> None:

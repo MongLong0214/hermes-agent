@@ -9,6 +9,8 @@ from contextlib import contextmanager
 
 import pytest
 
+from persistence.sqlite._fence import STORED_SCHEMA_VERSION  # this build stamps every store it writes 1000 + SCHEMA_VERSION
+
 from hermes_cli.session_export import to_legacy_export_dict
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence.sqlite.conversation._store.compression import publish_compression_child
@@ -282,7 +284,7 @@ def test_v24_inline_prompts_migrate_once_to_content_addressed_storage(tmp_path):
         assert len({row["system_prompt_hash"] for row in raw_sessions}) == 1
         assert db._read_one(
             "SELECT version FROM schema_version LIMIT 1"
-        )[0] == schema_version()
+        )[0] == STORED_SCHEMA_VERSION
 
 
 def test_compact_rows_omit_hash_and_never_read_prompt_blob(db, monkeypatch):

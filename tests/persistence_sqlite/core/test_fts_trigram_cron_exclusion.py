@@ -7,6 +7,7 @@ import sqlite3
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._fence import STORED_SCHEMA_VERSION  # this build stamps every store it writes 1000 + SCHEMA_VERSION
 from persistence.sqlite._schema_ddl import FTS_TRIGRAM_SQL, SCHEMA_VERSION
 from persistence.sqlite.admin._maintenance import _FtsStorageOptimizer
 from persistence.sqlite.conversation._store.messages import append_message
@@ -156,7 +157,7 @@ def test_existing_external_layout_rebuilds_trigram_on_upgrade(tmp_path, old_vers
         )] == [cron_id]
         new_cron_id = append_message(migrated, "cron", role="user", content="新增定时内容")
         assert new_cron_id not in _trigram_rowids(migrated)
-        assert migrated._conn.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
+        assert migrated._conn.execute("SELECT version FROM schema_version").fetchone()[0] == STORED_SCHEMA_VERSION
         migrated._conn.execute(
             "INSERT INTO messages_fts_trigram(messages_fts_trigram) VALUES('integrity-check')"
         )

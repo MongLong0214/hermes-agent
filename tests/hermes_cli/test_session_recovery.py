@@ -18,6 +18,7 @@ from hermes_cli.session_recovery import (
     inspect_session_database,
     recover_session_database,
 )
+from persistence.sqlite._fence import register_turn_fence_generation
 from persistence.sqlite.admin import _recovery
 from persistence_assembly import close_stores_under, open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
@@ -458,6 +459,7 @@ def test_partial_recovery_keeps_messages_when_sessions_are_unsalvageable(
 
     # sessions unrecoverable, messages intact — the reported shape.
     conn = sqlite3.connect(str(source), isolation_level=None)
+    register_turn_fence_generation(conn)  # the store is this build's, fenced at its generation
     try:
         conn.execute("DELETE FROM sessions")
     finally:
@@ -906,6 +908,7 @@ def test_partial_recovery_skips_phantom_row_rejected_by_destination_schema(
         conn.execute(f"PRAGMA schema_version={version + 1}")
         conn.execute("PRAGMA writable_schema=OFF")
     with sqlite3.connect(str(source), isolation_level=None) as conn:
+        register_turn_fence_generation(conn)  # the store is this build's, fenced at its generation
         conn.execute(
             "INSERT INTO sessions (id, source, started_at, title) VALUES ('phantom', 'cli', NULL, 'Phantom')"
         )

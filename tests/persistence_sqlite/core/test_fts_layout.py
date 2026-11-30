@@ -13,6 +13,7 @@ from persistence.sqlite._schema import (
     _has_fts_trash,
     _merge_fts_incrementally,
 )
+from persistence.sqlite._fence import STORED_SCHEMA_VERSION  # this build stamps every store it writes 1000 + SCHEMA_VERSION
 from persistence.sqlite._schema_ddl import FTS_SQL, FTS_STORAGE_VERSION, SCHEMA_SQL, SCHEMA_VERSION
 from persistence.sqlite.admin import _maintenance
 from persistence.sqlite.admin._maintenance import _FtsStorageOptimizer
@@ -513,7 +514,7 @@ class TestFTS5ToolCallMigration:
                 "SELECT version FROM schema_version LIMIT 1"
             ).fetchone()
             version = row["version"] if hasattr(row, "keys") else row[0]
-            assert version == SCHEMA_VERSION
+            assert version == STORED_SCHEMA_VERSION
         finally:
             session_db.close()
 
@@ -592,7 +593,7 @@ class TestFTSExternalContentMigration:
             version = db._conn.execute(
                 "SELECT version FROM schema_version"
             ).fetchone()[0]
-            assert version == SCHEMA_VERSION, "main schema version must advance"
+            assert version == STORED_SCHEMA_VERSION, "main schema version must advance"
             # But the FTS storage layout is NOT stamped current — it's legacy.
             assert db.get_meta("fts_storage_version") is None
             assert _FtsStorageOptimizer(db).fts_optimize_available() is True

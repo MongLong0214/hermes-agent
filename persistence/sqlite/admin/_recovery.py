@@ -18,7 +18,8 @@ from typing import Any, Callable, Iterator, Optional
 from persistence.core.admin import SessionRecoveryError, SessionRecoverySafetyError, SessionRecoverySourceError
 
 from .._holder import StoreHolder
-from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION
+from .._fence import STORED_SCHEMA_VERSION, register_turn_fence_generation
+from .._schema_ddl import FTS_STORAGE_VERSION
 from ..conversation._store.rules import EPOCH_MAX, EPOCH_MIN
 from ..gateway._delivery_ledger import _ensure_obligations_table
 from ..gateway._routes import apply_telegram_topic_migration
@@ -208,8 +209,11 @@ def _count_rows(conn: sqlite3.Connection, table: str) -> int:
 
 
 def _connect(path: Path) -> sqlite3.Connection:
-    """Autocommit connection with a short busy timeout (source snapshot or fresh output)."""
-    return sqlite3.connect(str(path), isolation_level=None, timeout=1.0)
+    """Autocommit connection with a short busy timeout (source snapshot or fresh output). It carries this
+    build's turn-fence generation: the fresh output is this build's fenced store."""
+    conn = sqlite3.connect(str(path), isolation_level=None, timeout=1.0)
+    register_turn_fence_generation(conn)
+    return conn
 
 
 @contextmanager
@@ -804,8 +808,9 @@ def _verify_structure(conn: sqlite3.Connection, verification: dict[str, Any]) ->
     verification["journal_mode"] = _journal_mode(conn)
     schema_row = conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
     verification["schema_version"] = int(schema_row[0]) if schema_row else None
-    if verification["schema_version"] != SCHEMA_VERSION:
-        errors.append(f"schema version is {verification['schema_version']}, expected {SCHEMA_VERSION}")
+    # The recovered store is this build's: fenced, so its stamp carries the lineage base.
+    if verification["schema_version"] != STORED_SCHEMA_VERSION:
+        errors.append(f"schema version is {verification['schema_version']}, expected {STORED_SCHEMA_VERSION}")
     meta = dict(conn.execute("SELECT key, value FROM state_meta WHERE key LIKE 'fts_%'").fetchall())
     meta = {str(key): value for key, value in meta.items()}
     verification["fts_meta"] = meta
@@ -1078,6 +1083,7 @@ def _recover_via_lost_and_found(
             f"and page-level .recover salvage failed: {exc}"
         ) from exc
     lf_conn = sqlite3.connect(str(lf_path), isolation_level=None)
+    register_turn_fence_generation(lf_conn)
     destination_conn = _fresh_destination(output)
     try:
         mapping = map_lost_and_found_rows(lf_conn, destination_conn)
@@ -1180,6 +1186,100 @@ def _recovery_report(
     }
 
 
+# ── Publication: the recovered database appears at its name only once the run finished ──
+#
+# The output is built in a private stage beside the name (same filesystem) and published by taking the
+# name atomically: a hard link, which never replaces, or an exclusive placeholder renamed over where the
+# filesystem has no hard links. A run cut short leaves nothing at the name; a stage a dead run left is
+# removed by the next run, a live run's never. A file or journal that appeared at the name meanwhile is
+# refused and left as it is: a foreign hot journal beside the recovered file would be rolled into it.
+
+_RECOVERY_STAGE_INFIX = ".recover-"
+_OUTPUT_SIDECARS = ("-journal", "-wal", "-shm")
+
+
+def _stage_owner_alive(stage: Path) -> bool:
+    try:
+        pid = int(stage.name.rsplit(_RECOVERY_STAGE_INFIX, 1)[1].split("-", 1)[0])
+    except (IndexError, ValueError):
+        return True  # not a stage this code named: never touched
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _remove_dead_recovery_stages(output: Path) -> None:
+    for stage in output.parent.glob(f".{output.name}{_RECOVERY_STAGE_INFIX}*"):
+        if stage.is_dir() and not _stage_owner_alive(stage):
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def _new_recovery_stage(output: Path) -> Path:
+    stage = output.parent / f".{output.name}{_RECOVERY_STAGE_INFIX}{os.getpid()}-{os.urandom(4).hex()}"
+    stage.mkdir(mode=0o700)
+    return stage
+
+
+def _fsync(path: Path, *, directory: bool = False) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY | (getattr(os, "O_DIRECTORY", 0) if directory else 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _taken_beside(output: Path) -> list:
+    return [f"{output}{suffix}" for suffix in ("",) + _OUTPUT_SIDECARS if Path(f"{output}{suffix}").exists()]
+
+
+def _publish_recovery_output(staged: Path, output: Path) -> None:
+    """Take *output*'s name for the finished *staged* database, never over or beside another file."""
+    if Path(f"{staged}-wal").exists():
+        conn = sqlite3.connect(str(staged), isolation_level=None)  # health: allow HX015 -- the private staged output
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.execute("PRAGMA journal_mode = DELETE")
+        finally:
+            conn.close()
+    if taken := _taken_beside(output):
+        raise SessionRecoverySafetyError(
+            f"Refusing to publish the recovered database: {', '.join(taken)} appeared during recovery and was "
+            "left as it is. Nothing was written at that name; move it aside and run recovery again.")
+    _fsync(staged)
+    ours = os.stat(staged)
+    try:
+        os.link(staged, output)
+    except FileExistsError as exc:
+        raise SessionRecoverySafetyError(
+            f"Refusing to publish the recovered database: {output} appeared during recovery and was left as it is.") from exc
+    except OSError:
+        # No hard links on this filesystem: an exclusive placeholder takes the name, then the rename fills it.
+        try:
+            os.close(os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError as exc:
+            raise SessionRecoverySafetyError(
+                f"Refusing to publish the recovered database: {output} appeared during recovery.") from exc
+        os.replace(staged, output)
+    if taken := [p for p in _taken_beside(output) if p != str(output)]:
+        # A journal that appeared while the name was taken belongs to another database: withdraw ours.
+        if os.path.samestat(ours, os.stat(output)):
+            output.unlink()
+        raise SessionRecoverySafetyError(
+            f"Refusing to publish the recovered database: {', '.join(taken)} appeared beside it; it was withdrawn.")
+    _fsync(output.parent, directory=True)
+
+
 def recover_session_database(
     source_path: Path, output_path: Path, *, work_dir: Optional[Path] = None, chunk_size: int = 1_000,
     progress_cb: Optional[ProgressCallback] = None, allow_partial: bool = False,
@@ -1215,6 +1315,22 @@ def _recover_session_database_output(
     source, output, work_root = _validate_paths(source_path, output_path=output_path, work_dir=work_dir)
     assert output is not None
     disk_space = _disk_space_preflight(source, work_root, output.parent)
+    _remove_dead_recovery_stages(output)
+    stage = _new_recovery_stage(output)
+    try:
+        report = _recover_into_stage(source, output, stage / output.name, work_root, disk_space, chunk_size=chunk_size,
+                                     progress_cb=progress_cb, allow_partial=allow_partial)
+        _publish_recovery_output(stage / output.name, output)
+        return report
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _recover_into_stage(
+    source: Path, output: Path, staged: Path, work_root: Path, disk_space: dict[str, Any], *, chunk_size: int,
+    progress_cb: Optional[ProgressCallback], allow_partial: bool,
+) -> dict[str, Any]:
+    """The recovery itself, written to *staged*; the report names *output*, where it is published."""
     temp_dir, snapshot_source, inspection = _snapshot_and_inspect(source, work_root)
     try:
         if not inspection.get("recoverable") and not allow_partial:
@@ -1226,16 +1342,18 @@ def _recover_session_database_output(
             )
         missing_required = [t for t in ("sessions", "messages") if not inspection["tables"][t].get("available")]
         if allow_partial and missing_required:  # no readable schema -> page-level lost_and_found salvage
-            return _recover_via_lost_and_found(
-                source=source, snapshot_source=snapshot_source, snapshot_dir=Path(temp_dir.name), output=output,
+            report = _recover_via_lost_and_found(
+                source=source, snapshot_source=snapshot_source, snapshot_dir=Path(temp_dir.name), output=staged,
                 inspection=inspection, disk_space=disk_space, missing_required=missing_required,
             )
+            report["output"] = str(output)
+            return report
         source_conn = _connect(snapshot_source)
         source_conn.execute("PRAGMA writable_schema=ON")
         destination_conn: Optional[sqlite3.Connection] = None
         try:
             destination_conn = _fresh_destination(
-                output, topic_tables=any(inspection["tables"][table].get("available") for table in _TOPIC_TABLES),
+                staged, topic_tables=any(inspection["tables"][table].get("available") for table in _TOPIC_TABLES),
             )
             copy_report: dict[str, dict[str, Any]] = {}
             for table in (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES):
@@ -1260,7 +1378,7 @@ def _recover_session_database_output(
             if table in _CANONICAL_TABLES or inspection["tables"].get(table, {}).get("available")
         }
         verification = _verify_recovered_database(
-            output, expected_counts=expected_counts, copy_report=copy_report, allow_partial=allow_partial,
+            staged, expected_counts=expected_counts, copy_report=copy_report, allow_partial=allow_partial,
             orphan_cleanup=orphan_cleanup,
         )
         return _recovery_report(
