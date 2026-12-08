@@ -303,7 +303,10 @@ class GatewayGoalsMixin:
                 conversation.goal_compression_recovery = next_state
             if source is not None:
                 await self._defer_goal_status_notice_after_delivery(source, msg)
-            self._enqueue_goal_continuation(source, prompt)
+            self._enqueue_goal_continuation(
+                source, prompt, session_id=getattr(session_entry, "session_id", None),
+                goal_instance=mgr.state.created_at,
+            )
             return
         if conversation is not None:
             conversation.goal_compression_recovery = None
@@ -330,9 +333,15 @@ class GatewayGoalsMixin:
         if msg and source is not None:
             await self._defer_goal_status_notice_after_delivery(source, msg)
         if decision.get("should_continue"):
-            self._enqueue_goal_continuation(source, decision.get("continuation_prompt"))
+            self._enqueue_goal_continuation(
+                source, decision.get("continuation_prompt"),
+                session_id=getattr(session_entry, "session_id", None), goal_instance=mgr.state.created_at,
+            )
 
-    def _enqueue_goal_continuation(self, source: Any, prompt: Optional[str]) -> None:
+    def _enqueue_goal_continuation(
+        self, source: Any, prompt: Optional[str], *, session_id: Optional[str] = None,
+        goal_instance: Optional[float] = None,
+    ) -> None:
         """Enqueue via the adapter's FIFO so a user message already in flight preempts naturally."""
         if not prompt or source is None:
             return
@@ -340,7 +349,13 @@ class GatewayGoalsMixin:
             adapter = self._delivery_adapter_for(source)
             _quick_key = self._session_key_for_source(source)
             if adapter and _quick_key:
-                self._enqueue_fifo(_quick_key, self._synthetic_prompt_event(source, prompt), adapter)
+                event = self._synthetic_prompt_event(source, prompt)
+                # A FIFO item can outlive the goal that authorized it.  Fence it
+                # to this persisted goal instance/session so the real drain cannot run stale
+                # work after /goal replaces the target or the session changes.
+                event.metadata["goal_continuation_session_id"] = session_id
+                event.metadata["goal_continuation_instance"] = goal_instance
+                self._enqueue_fifo(_quick_key, event, adapter)
         except Exception as exc:
             logger.debug("goal continuation: enqueue failed: %s", exc)
 

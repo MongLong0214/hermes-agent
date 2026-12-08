@@ -4094,9 +4094,9 @@ class GatewayTurnMixin:
         # See #60671.
         if pending_event is not None:
             next_source = getattr(pending_event, "source", None) or source
-            if self._is_goal_continuation_event(pending_event) and not self._goal_still_active_for_session(session_id):
+            if self._is_goal_continuation_event(pending_event) and not self._goal_still_active_for_session(session_id, pending_event):
                 logger.info(
-                    "Discarding stale goal continuation for session %s — goal is no longer active",
+                    "Discarding stale goal continuation for session %s — goal or session changed",
                     session_key or "?",
                 )
                 return result

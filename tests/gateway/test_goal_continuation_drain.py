@@ -18,6 +18,8 @@ silently stalling goal loops on messaging gateways.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -202,3 +204,79 @@ async def test_runner_goal_hook_enqueues_into_the_key_the_adapter_drains(hermes_
         f"drains: pending keys={list(adapter._pending_messages)} "
         f"expected={adapter_key}"
     )
+    pending = adapter._pending_messages[adapter_key]
+    assert pending.metadata["goal_continuation_session_id"] == session_entry.session_id
+    assert pending.metadata["goal_continuation_instance"] == GoalManager(session_entry.session_id).state.created_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("replacement_goal", "include_instance", "should_dispatch"),
+    [
+        ("goal A", True, False),  # identical-text replacement
+        ("goal B", True, False),
+        (None, False, False),       # unstamped native continuation fails closed
+        (None, True, True),         # the active goal instance continues
+    ],
+)
+async def test_goal_continuation_dispatch_is_fenced_to_goal_instance(
+    hermes_home, replacement_goal, include_instance, should_dispatch,
+):
+    """The real queued-followup dispatch must fence a continuation to its goal.
+
+    A queued turn is synthetic work authorized for one persisted goal instance.
+    It may run only while that instance remains active. Replacements, including
+    identical-text replacements, and missing native fence metadata must not run.
+    """
+    from gateway.run import GatewayRunner
+    from hermes_cli.goals import GoalManager
+
+    session_id = "goal-replacement-fence"
+    source = _slack_thread_source()
+    GoalManager(session_id).set("goal A")
+    first_instance = GoalManager(session_id).state.created_at
+    pending_event = MessageEvent(
+        text=CONTINUATION_TEXT.replace("ship it", "goal A"),
+        message_type=MessageType.TEXT,
+        source=source,
+    )
+    pending_event.metadata["goal_continuation_session_id"] = session_id
+    if include_instance:
+        pending_event.metadata["goal_continuation_instance"] = first_instance
+    if replacement_goal is not None:
+        GoalManager(session_id).set(replacement_goal)
+        assert GoalManager(session_id).state.created_at != first_instance
+
+    runner = object.__new__(GatewayRunner)
+    runner._MAX_INTERRUPT_DEPTH = 8
+    runner._run_agent = AsyncMock(return_value={"final_response": "wrong goal", "messages": []})
+    runner._run_agent_deliver_first_response = AsyncMock()
+    runner._session_key_for_source = MagicMock(return_value=build_session_key(source))
+    runner._prepare_profile_scoped_inbound_message_text = AsyncMock(return_value=pending_event.text)
+    runner._reply_anchor_for_event = MagicMock(return_value=None)
+    runner._delivery_adapter_for = MagicMock(return_value=None)
+    runner._refresh_agent_cache_message_count = AsyncMock()
+    turn_ctx = SimpleNamespace(
+        source=source,
+        session_id=session_id,
+        session_key=build_session_key(source),
+        run_generation=1,
+        _interrupt_depth=0,
+        history=[],
+        _status_thread_metadata=None,
+        context_prompt=None,
+        result_holder=[None],
+    )
+    result = {"interrupted": True, "messages": []}
+
+    dispatched = await GatewayRunner._run_agent_queued_followup(
+        runner, turn_ctx, adapter=None, pending=pending_event.text,
+        pending_event=pending_event, response="response", result=result, stream_task=None,
+    )
+
+    if should_dispatch:
+        assert dispatched is not result
+        runner._run_agent.assert_awaited_once()
+    else:
+        assert dispatched is result
+        runner._run_agent.assert_not_awaited()

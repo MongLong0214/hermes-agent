@@ -217,13 +217,24 @@ class GatewayBusySessionMixin:
             self._peek_session_state(session_key).conversation.queued_events = kept
         return removed
 
-    def _goal_still_active_for_session(self, session_id: str) -> bool:
-        """Best-effort fresh DB check before running a queued continuation."""
+    def _goal_still_active_for_session(self, session_id: str, event: Any = None) -> bool:
+        """Best-effort fresh check that a queued continuation still belongs to this goal."""
         if not session_id:
+            return False
+        metadata = getattr(event, "metadata", {}) or {}
+        queued_session_id = metadata.get("goal_continuation_session_id")
+        queued_instance = metadata.get("goal_continuation_instance")
+        # These fields are stamped only by the native post-turn enqueue path.
+        # A runtime-generated continuation without both cannot be tied to an
+        # active goal instance and must not be dispatched.
+        if queued_session_id != session_id or queued_instance is None:
             return False
         try:
             from hermes_cli.goals import GoalManager
-            return GoalManager(session_id=session_id).is_active()
+            mgr = GoalManager(session_id=session_id)
+            if not mgr.is_active():
+                return False
+            return queued_instance == getattr(mgr.state, "created_at", None)
         except Exception as exc:
             logger.debug("goal continuation: active-state recheck failed: %s", exc)
             return False
