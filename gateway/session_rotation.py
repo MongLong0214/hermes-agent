@@ -47,6 +47,7 @@ _SCANNED_ROWS = 200
 _OWNER_KINDS = (None, "", "owner_relay")  # Telegram owner rows; gateway.owner_relay.DISPLAY_KIND
 _SUMMARY_MAX_TOKENS = 4000
 _SUMMARY_TIMEOUT = 10.0
+_MAX_COMPACTIONS = 3
 _SUMMARY_PROMPT = (
     "Write a compact historical handoff for the next session, targeting at most 3000 tokens. "
     "Preserve active projects and their current state (including open PRs and runs with their IDs), "
@@ -79,9 +80,21 @@ def rotation_due(runner: Any, session_key: str) -> Optional[tuple[int, int]]:
     if threshold <= 0:
         compression = (runner._read_user_config() or {}).get("compression")
         threshold = _int(compression.get("threshold_tokens")) if isinstance(compression, dict) else 0
-    if threshold <= 0 or tokens < threshold:
+    if threshold > 0 and tokens >= threshold:
+        return tokens, threshold
+    # A session compacted this many times keeps only summaries of summaries: rotate it even when
+    # compaction still keeps the prompt under budget (2026-12-02..08 one CEO session ran 6 days
+    # through 11 compactions). Counted from the transcript, which survives agent rebuilds.
+    try:
+        db = runner.session_store._persistence_for_key(session_key)
+        compactions = sum(
+            1 for stored in db.messages.read_transcript(entry.session_id)
+            if is_compaction_summary_message(stored.as_wire_row()))
+    except Exception:
         return None
-    return tokens, threshold
+    if compactions >= _MAX_COMPACTIONS:
+        return max(tokens, 1), max(threshold, 1)
+    return None
 
 
 def _int(value: Any) -> int:

@@ -603,3 +603,23 @@ def test_rotation_reuses_the_last_compaction_summary_without_waiting_on_the_mode
     assert "> Atlas PR #42 is open; the owner asked to hold the release." in handoff["content"]
     assert "- owner: Please check run 17" in handoff["content"]
     rotation_summary.assert_not_awaited()
+
+
+def test_a_session_compacted_three_times_rotates_even_under_the_token_threshold(ingress, send, monkeypatch):
+    from agent.context_compressor import SUMMARY_PREFIX
+    from gateway.session_rotation import rotation_due
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
+
+    async def exercise():
+        await h.warm()
+        sid = _session_id(h)
+        assert rotation_due(h.runner, h.key) is None
+        _append_rows(_store(h), sid, [{"role": "user", "content": SUMMARY_PREFIX + f"\nsummary {i}"} for i in range(2)])
+        assert rotation_due(h.runner, h.key) is None
+        _append_rows(_store(h), sid, [{"role": "user", "content": SUMMARY_PREFIX + "\nsummary 2"}])
+        assert rotation_due(h.runner, h.key) is not None
+        assert await h.runner._rotate_aged_session(h.key)
+        assert _session_id(h) != sid
+
+    asyncio.run(exercise())
