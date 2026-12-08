@@ -567,3 +567,39 @@ def test_the_idle_check_uses_the_owning_profiles_threshold(ingress, monkeypatch)
         assert runner.session_store._entries[entry.session_key].session_id != old_sid
     finally:
         set_multiplex_active(before)
+
+
+def test_rotation_reuses_the_last_compaction_summary_without_waiting_on_the_model(
+        ingress, send, monkeypatch, rotation_summary):
+    """The live compression model takes ~150s; the rotation must not wait on it when the old
+    session already holds a compaction summary."""
+    import time
+    from agent.context_compressor import SUMMARY_PREFIX
+
+    async def slow(**kwargs):
+        await asyncio.sleep(30)
+        raise AssertionError("the summary model must not be called")
+    rotation_summary.side_effect = slow
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
+    compacted = SUMMARY_PREFIX + "\nAtlas PR #42 is open; the owner asked to hold the release."
+
+    async def exercise():
+        await h.warm()
+        old_sid = _session_id(h)
+        _append_rows(_store(h), old_sid, [
+            {"role": "user", "content": compacted},
+            {"role": "user", "content": "Please check run 17"},
+        ])
+        _age(h)
+        started = time.monotonic()
+        assert await h.runner._rotate_aged_session(h.key)
+        elapsed = time.monotonic() - started
+        [handoff] = _transcript(h, _session_id(h))
+        return elapsed, handoff
+
+    elapsed, handoff = asyncio.run(exercise())
+    assert elapsed < 5, f"rotation waited {elapsed:.1f}s"
+    assert "> Atlas PR #42 is open; the owner asked to hold the release." in handoff["content"]
+    assert "- owner: Please check run 17" in handoff["content"]
+    rotation_summary.assert_not_awaited()

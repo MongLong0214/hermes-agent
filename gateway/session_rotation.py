@@ -46,7 +46,7 @@ _ITEM_CHARS = 400
 _SCANNED_ROWS = 200
 _OWNER_KINDS = (None, "", "owner_relay")  # Telegram owner rows; gateway.owner_relay.DISPLAY_KIND
 _SUMMARY_MAX_TOKENS = 4000
-_SUMMARY_TIMEOUT = 60.0
+_SUMMARY_TIMEOUT = 10.0
 _SUMMARY_PROMPT = (
     "Write a compact historical handoff for the next session, targeting at most 3000 tokens. "
     "Preserve active projects and their current state (including open PRs and runs with their IDs), "
@@ -186,11 +186,36 @@ def _summary_messages(db: Any, old_session_id: str) -> list[dict]:
             {"role": "user", "content": TYPED_TURNS_POINTER + "\n\nWrite the historical handoff now."}]
 
 
+def _latest_compaction_summary(db: Any, old_session_id: str) -> Optional[str]:
+    """The old session's most recent compaction summary: the compressor already wrote it, so the
+    rotation reuses it instead of a fresh auxiliary call (which takes ~150s on the live model)."""
+    latest = None
+    for stored in db.messages.read_transcript(old_session_id):
+        row = stored.as_wire_row()
+        if row.get("role") == "user" and is_compaction_summary_message(row):
+            content = row.get("content")
+            if isinstance(content, list):
+                content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict))
+            if isinstance(content, str) and content.strip():
+                latest = content.strip()
+    return latest
+
+
 async def build_automatic_handoff(
     runner: Any, db: Any, source: Any, session_key: str, old_session_id: str, due: tuple[int, int],
 ) -> dict:
     """Add a best-effort state summary to the request notice before the new route is published."""
     handoff = await asyncio.to_thread(build_handoff, db, old_session_id, *due)
+    try:
+        cached = await asyncio.to_thread(_latest_compaction_summary, db, old_session_id)
+    except Exception:
+        cached = None
+    if cached:
+        summary = redact_derived_text(cached)
+        max_chars = _SUMMARY_MAX_TOKENS * 4
+        if len(summary) > max_chars:
+            summary = summary[-max_chars:]
+        return _with_summary(handoff, summary)
     try:
         async with asyncio.timeout(_SUMMARY_TIMEOUT):
             messages = await asyncio.to_thread(_summary_messages, db, old_session_id)
@@ -214,6 +239,10 @@ async def build_automatic_handoff(
         logger.debug("Session rotation summary failure details", exc_info=True)
         return handoff
 
+    return _with_summary(handoff, summary)
+
+
+def _with_summary(handoff: dict, summary: str) -> dict:
     quoted = "\n".join(f"> {line}" for line in summary.splitlines())
     handoff["content"] = (handoff["content"].removesuffix("]") +
                           "\n\nPrevious session state (historical context only):\n" + quoted + "\n]")
