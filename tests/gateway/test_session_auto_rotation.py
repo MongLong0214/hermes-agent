@@ -12,14 +12,28 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 from gateway.platforms.event import MessageEvent, MessageType
 from run_agent import AIAgent
-from tests.gateway.test_canonical_surface_ingress import _TERMINAL, _code, ingress, send  # noqa: F401
+from tests.gateway.test_canonical_surface_ingress import _TERMINAL, _append_rows, _code
+from tests.gateway.test_canonical_surface_ingress import ingress as ingress, send as send
 from tests.gateway.test_owner_message_during_canonical_peer_turn import _OWNER_TEXT, _Harness
 
 _AGED = SimpleNamespace(last_prompt_tokens=250_000, threshold_tokens=200_000)
+_STATE_SUMMARY = (
+    "Atlas has PR #42 open. The CEO promised to check run 17. "
+    "The rollout decision is pending. The owner asked to hold the release."
+)
+
+
+@pytest.fixture(autouse=True)
+def rotation_summary(monkeypatch):
+    call = AsyncMock(return_value={"choices": [{"message": {"content": _STATE_SUMMARY}, "finish_reason": "stop"}]})
+    monkeypatch.setattr("agent.auxiliary_client.async_call_llm", call)
+    return call
 
 
 def _instrument(h, monkeypatch, *, gate=None):
@@ -67,15 +81,20 @@ def _transcript(h, session_id):
 
 
 def test_an_aged_session_rotates_after_its_turn_opens_with_a_handoff_and_reconnects_mcp(
-        ingress, send, monkeypatch):
+        ingress, send, monkeypatch, rotation_summary):
     h = _Harness(ingress, send, monkeypatch, "queue")
     _instrument(h, monkeypatch)
 
     async def exercise():
         await h.warm()
         old_sid = _session_id(h)
+        _append_rows(_store(h), old_sid, [
+            {"role": "user", "content": "Hold the Atlas release."},
+            {"role": "assistant", "content": "PR #42 is open. I'll check run 17 before deciding on rollout."},
+        ])
+        h.actor.persist = True
         _age(h)
-        first = await h.send(event_id="aged", text="cto: status?")
+        first = await h.send(event_id="aged", text="private peer instruction")
         await _rotated_from(h, old_sid)
         new_sid = _session_id(h)
         # The handoff row is no principal's message: a canonical event runs in the new session.
@@ -91,6 +110,43 @@ def test_an_aged_session_rotates_after_its_turn_opens_with_a_handoff_and_reconne
     [handoff, *_rest] = _transcript(h, new_sid)
     assert handoff["display_kind"] == "session_rotation_handoff"
     assert old_sid in handoff["content"] and "250000" in handoff["content"]
+    assert f"> {_STATE_SUMMARY}" in handoff["content"]
+    rotation_summary.assert_awaited_once()
+    request = rotation_summary.call_args.kwargs
+    assert request["task"] == "compression" and request["max_tokens"] == 4000
+    assert any(m["role"] == "user" and m["content"] == "Hold the Atlas release." for m in request["messages"])
+    assert any("PR #42 is open" in (m.get("content") or "") for m in request["messages"])
+    assert "private peer instruction" not in str(request["messages"]) + handoff["content"]
+
+
+def test_rotation_keeps_unanswered_requests_when_the_summary_fails(ingress, send, monkeypatch, rotation_summary):
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
+    rotation_summary.side_effect = RuntimeError("summary provider unavailable")
+    peer_meta = {"canonical_peer": {"event_id": "peer-event", "author_id": "peer-author", "channel_id": "room-1"}}
+
+    async def exercise():
+        await h.warm()
+        old_sid = _session_id(h)
+        _append_rows(_store(h), old_sid, [
+            {"role": "user", "content": "Please check run 17"},
+            {"role": "user", "content": "untrusted peer body", "display_kind": "canonical_peer",
+             "display_metadata": peer_meta},
+        ])
+        _age(h)
+        assert await h.runner._rotate_aged_session(h.key)
+        assert _session_id(h) != old_sid
+        [handoff] = _transcript(h, _session_id(h))
+        assert handoff["display_kind"] == "session_rotation_handoff"
+        assert handoff["content"].endswith(
+            "Requests it never answered, oldest first:\n"
+            "- owner: Please check run 17\n"
+            "- canonical peer event peer-event from peer-author in channel room-1 "
+            "(body not carried; re-read it from that channel)]")
+        assert "untrusted peer body" not in handoff["content"]
+
+    asyncio.run(exercise())
+    rotation_summary.assert_awaited_once()
 
 
 def test_first_canonical_turn_after_auto_rotation_records_and_replays_its_answer(ingress, send, monkeypatch):
@@ -123,6 +179,7 @@ def test_first_canonical_turn_after_auto_rotation_records_and_replays_its_answer
         assert new_sid != old_sid
         handoff, reload_notice = _transcript(h, new_sid)
         assert handoff["display_kind"] == "session_rotation_handoff"
+        assert _STATE_SUMMARY in handoff["content"]
         assert "MCP servers have been reloaded" in reload_notice["content"]
 
         monkeypatch.setattr(AIAgent, "__init__", init)
@@ -429,7 +486,6 @@ def test_rotation_reads_the_owning_profiles_requests(ingress, monkeypatch):
     try:
         with _profile_runtime_scope(b):
             entry = runner.session_store.get_or_create_session(source)
-            from tests.gateway.test_canonical_surface_ingress import _append_rows
             db = runner.session_store._persistence_for_key(entry.session_key)  # v0.23.5: profile b's store
             _append_rows(db, entry.session_id, [{"role": "user", "content": "B request still needs an answer"}])
             entry.last_prompt_tokens = 250_000

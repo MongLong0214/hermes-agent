@@ -383,8 +383,8 @@ class GatewaySessionCommandsMixin:
         task.add_done_callback(tasks.discard)
 
     async def _rotate_aged_session(self, session_key: str) -> bool:
-        """Rotate an aged, idle session through the ``/new`` path, open the new one with the handoff
-        of its open requests, reconnect MCP, then hand the session to anything that queued meanwhile.
+        """Rotate an aged, idle session through the ``/new`` path, open the new one with its handoff,
+        reconnect MCP, then hand the session to anything that queued meanwhile.
         Everything up to marking the session rotating runs without an await, so no turn is admitted
         between the idle check and the mark. True when it rotated."""
         entry = getattr(self.session_store, "_entries", {}).get(session_key)
@@ -409,7 +409,7 @@ class GatewaySessionCommandsMixin:
 
     async def _rotate_marked_session(self, session_key: str, source: SessionSource) -> bool:
         """The rotation itself, in the session's profile scope (its config, state.db and secrets)."""
-        from gateway.session_rotation import build_handoff, rotation_due
+        from gateway.session_rotation import build_automatic_handoff, rotation_due
         due = rotation_due(self, session_key)
         entry = getattr(self.session_store, "_entries", {}).get(session_key)
         if due is None or entry is None:
@@ -423,7 +423,7 @@ class GatewaySessionCommandsMixin:
         handoff = None
         if db is not None:
             try:
-                handoff = await asyncio.to_thread(build_handoff, db, old_sid, *due)
+                handoff = await build_automatic_handoff(self, db, source, session_key, old_sid, due)
             except Exception:
                 logger.warning("Session rotation handoff for %s could not be read", old_sid, exc_info=True)
         await self._reset_session_for_event(event)
