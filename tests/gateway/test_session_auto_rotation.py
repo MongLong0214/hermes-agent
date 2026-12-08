@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 from gateway.platforms.event import MessageEvent, MessageType
+from run_agent import AIAgent
 from tests.gateway.test_canonical_surface_ingress import _TERMINAL, _code, ingress, send  # noqa: F401
 from tests.gateway.test_owner_message_during_canonical_peer_turn import _OWNER_TEXT, _Harness
 
@@ -89,6 +91,62 @@ def test_an_aged_session_rotates_after_its_turn_opens_with_a_handoff_and_reconne
     [handoff, *_rest] = _transcript(h, new_sid)
     assert handoff["display_kind"] == "session_rotation_handoff"
     assert old_sid in handoff["content"] and "250000" in handoff["content"]
+
+
+def test_first_canonical_turn_after_auto_rotation_records_and_replays_its_answer(ingress, send, monkeypatch):
+    import run_agent
+    from tests.agent.test_export_current_turn_boundary import _stub
+
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    monkeypatch.setattr("tools.mcp_tool_lifecycle.shutdown_mcp_servers", lambda **kwargs: None)
+    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", lambda: [])
+    monkeypatch.setattr("tools.mcp_tool_discovery.mcp_servers_not_connected", lambda: [])
+    monkeypatch.setattr("tools.mcp_tool_agent.reprobe_tool_availability", lambda: None)
+    answer = "answer from the new session"
+    completion = MagicMock(side_effect=[_stub(answer), _stub("follow-up answer")])
+    real_init = AIAgent.__init__
+
+    def init(actor, **kwargs):
+        real_init(actor, **kwargs)
+        actor.client = MagicMock()
+        actor.client.chat.completions.create = completion
+
+    async def exercise():
+        await h.warm()
+        h.actor.persist = True
+        assert await send(event_id="old", text="old session question") == (
+            200, {"event_id": "old", "text": _TERMINAL})
+        old_sid = _session_id(h)
+        _age(h)
+        assert await h.runner._rotate_aged_session(h.key)
+        new_sid = _session_id(h)
+        assert new_sid != old_sid
+        handoff, reload_notice = _transcript(h, new_sid)
+        assert handoff["display_kind"] == "session_rotation_handoff"
+        assert "MCP servers have been reloaded" in reload_notice["content"]
+
+        monkeypatch.setattr(AIAgent, "__init__", init)
+        monkeypatch.setattr(run_agent, "AIAgent", AIAgent)
+        first = await send(event_id="fresh", text="cto: next")
+        completion.assert_called_once()
+        assert first == (200, {"event_id": "fresh", "text": answer}), ingress.receipts()
+        assert await send(event_id="fresh", text="cto: next") == first
+        completion.assert_called_once()
+        [peer] = [row for row in _transcript(h, new_sid) if row.get("display_kind") == "canonical_peer"]
+        assert peer["content"] == "cto: next"
+        assert any(receipt["state"] == "terminal" and receipt.get("response", {}).get("terminal_text") == answer
+                   for receipt in ingress.receipts())
+
+        [first_prompt] = [m["content"] for m in completion.call_args.kwargs["messages"] if m["role"] == "user"]
+        assert handoff["content"] in first_prompt and reload_notice["content"] in first_prompt
+        assert "[Canonical event principal=peer " in first_prompt
+        assert "old session question" not in first_prompt and _TERMINAL not in first_prompt
+        assert await send(event_id="follow-up", text="cto: follow-up") == (
+            200, {"event_id": "follow-up", "text": "follow-up answer"})
+        first_replayed = next(m["content"] for m in completion.call_args.kwargs["messages"] if m["role"] == "user")
+        assert first_replayed == first_prompt
+
+    asyncio.run(exercise())
 
 
 def test_a_session_under_the_threshold_is_never_rotated(ingress, send, monkeypatch):

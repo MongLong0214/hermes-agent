@@ -92,6 +92,7 @@ def drop_stale_api_content(msg: dict[str, Any]) -> None:
 
 
 STEER_DISPLAY_KIND = "steer"
+CANONICAL_INGRESS_DISPLAY_KINDS = ("canonical_peer", "owner_relay")
 
 
 PARTIAL_FAILED_TURN_NOTICE = (
@@ -1320,6 +1321,10 @@ def _merge_consecutive_users(messages: list[dict]) -> tuple[list[dict], int]:
             # A /steer row that ended the previous run is already persisted; merging the next
             # prompt into it would rewrite it in place and re-break replay parity.
             and prev.get("display_kind") != STEER_DISPLAY_KIND
+            # Canonical receipts prove a distinct opening row. Keep its provenance intact in
+            # history and let request assembly merge adjacent users on the provider copy.
+            and prev.get("display_kind") not in CANONICAL_INGRESS_DISPLAY_KINDS
+            and msg.get("display_kind") not in CANONICAL_INGRESS_DISPLAY_KINDS
             # Plain-text only, and never a passive (``observed``) row into an addressed turn: the merged
             # row keeps observed=True, so replay would fold the addressed text into the group context.
             and _plain_text(prev.get("content", "")) and _plain_text(msg.get("content", ""))

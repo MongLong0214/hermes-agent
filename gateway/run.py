@@ -48,6 +48,7 @@ from hermes_cli.config import _is_ssh_remote_tilde_cwd, cfg_get, config_exists
 from gateway.run_common import _csv_or_list_to_set
 from hermes_cli.fallback_config import pre_agent_fallback_notice
 from gateway.turn_executor import _UnboundedThreadExecutor
+from session_rules.turns import CANONICAL_INGRESS_DISPLAY_KINDS
 
 # Per-session AIAgent cache bounds (agents are heavy); see _enforce_agent_cache_cap/_session_housekeeping_watcher.
 _AGENT_CACHE_MAX_SIZE = 128
@@ -1143,6 +1144,9 @@ def _build_replay_entry(
     if preserve_timestamp and msg.get("timestamp"):
         entry["timestamp"] = msg["timestamp"]
     entry.update(replay_metadata_fields(msg))  # a proactive prune re-persists this view: keep flags and stamp
+    if msg.get("display_kind") in CANONICAL_INGRESS_DISPLAY_KINDS:
+        # Keep the authored row distinct from surrounding notices during live alternation repair.
+        entry.update((key, msg[key]) for key in ("display_kind", "display_metadata") if key in msg)
     # Replay rebuilds the SAME conversation: every role keeps its uid and merge witness, so a context engine sees the
     # uids the store holds. Tool-call uid maps stay on rows that still carry their calls (those pass through whole).
     copy_identity_fields({key: msg[key] for key in (MESSAGE_UID, ABSORBED_MESSAGE_UIDS) if key in msg}, entry)
