@@ -825,24 +825,57 @@ def is_silent_answer(answer):
 
 # gateway/owner_relay.py ``HEADER``: a CTO message whose content opens with it relays the owner.
 OWNER_RELAY_HEADER = "[owner-relay v1]"
+SILENT_PRINCIPALS = frozenset({"peer", "acp_notification"})
 
 
 def silence_allowed(snapshot, author, channel, body):
     """True only for a message from the room's own peer (its CTO) that relays no owner instruction: the one
-    kind of event the CEO may leave unanswered, so the only one offered ``SILENT_ANSWER`` and the only one
-    whose ``SILENT_ANSWER`` is not posted. The owner, a relay of the owner (the relay header anywhere in the
-    content, a superset of the gateway's own test, so a relay is never taken for a peer message), another
-    author, an unreadable roster or an inactive room give False: their answer is posted whatever it says."""
+    kind of event the CEO may leave unanswered, so the only one offered ``SILENT_ANSWER`` and, with an ACP
+    daemon notification (``is_acp_notification``), the only one whose ``SILENT_ANSWER`` is not posted. The
+    owner, a relay of the owner (the relay header anywhere in the content, a superset of the gateway's own
+    test, so a relay is never taken for a peer message), another author, an unreadable roster or an inactive
+    room give False: their answer is posted whatever it says."""
     if snapshot is None or author == OWNER or not isinstance(body, str) or OWNER_RELAY_HEADER in body:
         return False
     room = snapshot.active(channel)
     return bool(room) and author == room["peer"]["pubkey"]
 
 
-def journal_silent(event_id, channel, answer):
+# The ACP daemon's envelope around a CEO_NOTIFICATION, as src/buzz/buzz-adapter.ts ``render`` writes it.
+_ACP_NOTIFICATION = re.compile(
+    r'\s*(?:@\S+\s+)?<acp-envelope roleKey="CEO" bindingGeneration="\d+" targetSessionId="[^"\s]*" runId="[^"\s]*" '
+    r'messageId="msg_[0-9a-f]+" payloadDigest="sha256:([0-9a-f]{64})" expiresAt="[^"\s]*">\n'
+    r'CEO_NOTIFICATION\n(\{.*\})\n</acp-envelope>\s*', re.DOTALL)
+
+
+def is_acp_notification(snapshot, author, channel, body):
+    """True only for an ACP daemon ``CEO_NOTIFICATION`` in an active room: its ``[SILENT]`` answer is not
+    posted (CEO ruling 2026-12-21). The daemon signs with the owner's key, so the author proves nothing about
+    which of the two wrote it: the whole body must be the daemon's envelope, of that kind, and its payload must
+    hash to the digest the envelope states (ACP src/core/digest.ts ``digestOf``). Anything else from that key,
+    text around an envelope included, is the owner's message and its answer is posted."""
+    if snapshot is None or author != OWNER or not isinstance(body, str) or not snapshot.active(channel):
+        return False
+    lines = body.split("\n")  # buzz-acp's own last lines, after the content: ``Tags: …`` and, when it has any, ``Parsed: …``
+    for trailer in ("Parsed: ", "Tags: "):
+        if lines[-1].startswith(trailer):
+            lines.pop()
+    match = _ACP_NOTIFICATION.fullmatch("\n".join(lines))
+    if match is None:
+        return False
+    try:
+        payload = json.loads(match[2])
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return isinstance(payload, dict) and _sha256(canonical) == match[1]
+    except (ValueError, RecursionError):  # not JSON, unencodable or nested too deep: not a daemon payload
+        return False
+
+
+def journal_silent(event_id, channel, answer, principal):
     """Journal the CEO's explicit no-reply answer in the event's one delivery slot, the slot its post would
-    take: ``kind`` ``answer``, ``state`` ``silent``, ``delivery`` ``not_posted``. Nothing is sent. The slot
-    keeps a replay from posting it later, and recovery reads the event as answered."""
+    take: ``kind`` ``answer``, ``state`` ``silent``, ``delivery`` ``not_posted``, and whose event it was
+    (``principal``, one of ``SILENT_PRINCIPALS``). Nothing is sent. The slot keeps a replay from posting it
+    later, and recovery reads the event as answered."""
     name = outcome_key(event_id, channel)
     fd, why = _claim(name)
     if fd is None:
@@ -852,7 +885,7 @@ def journal_silent(event_id, channel, answer):
     with os.fdopen(fd, "w") as marker:
         marker.write(json.dumps({
             "journal": 2, "sent": False, "state": "silent", "delivery": "not_posted", "kind": "answer",
-            "principal": "peer", "event_id": event_id, "ref": None, "channel": channel,
+            "principal": principal, "event_id": event_id, "ref": None, "channel": channel,
             "roster_generation": getattr(_local, "roster_generation", None), "reply_to": event_id,
             "reason": f"the CEO answered {SILENT_ANSWER}: no reply", "body_sha256": _sha256(answer),
             "attempts": 0, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}) + "\n")
@@ -1620,7 +1653,7 @@ def recovery_delivery_state(event_id):
     if any(r.get("kind") == "answer"
            and ((r.get("sent") is True and "disposition" in r
                  and (r["disposition"] is None or r.get("reply_state") == "confirmed"))
-                or (r.get("state") == "silent" and r.get("principal") == "peer"))
+                or (r.get("state") == "silent" and r.get("principal") in SILENT_PRINCIPALS))
            for r in records):
         return "answered"
     with _INFLIGHT_LOCK:
@@ -2161,8 +2194,10 @@ def deliver_event(session, parsed, text, mentioned):  # health: allow CC -- kept
     if fitted[0] is not text:
         log(f"prompt {base[:12]}… {len(text)} chars is over the gateway limit {GATEWAY_TEXT_LIMIT}: "
             f"omitted {fitted[1]} thread messages ({fitted[2]} chars), submitting {len(fitted[0])} chars")
-    # Silence is the peer's alone: an owner message or an owner relay is never offered it.
+    # Silence is offered to the peer alone, and honoured besides only for the ACP daemon's own notification:
+    # an owner message or an owner relay is never offered it and its answer is always posted.
     silent_ok = silence_allowed(snapshot, author, channel, body)
+    acp_notice = not silent_ok and is_acp_notification(snapshot, author, channel, body)
     text = offer_silent_answer(fitted[0]) if silent_ok else fitted[0]
     if not begin_submission(session, base, channel):
         return
@@ -2237,8 +2272,8 @@ def deliver_event(session, parsed, text, mentioned):  # health: allow CC -- kept
         # cleared from ``.answer``, it takes that slot, where the event's one terminal answer lives.
         publish_reply(base, channel, UNANSWERED_NOTICE.format(disposition=owed, event=base), kind="notice",
                       preclaim=cleared != ".answer", owed=owed)
-    elif answered and silent_ok and is_silent_answer(answer):
-        journal_silent(base, channel, answer)
+    elif answered and (silent_ok or acp_notice) and is_silent_answer(answer):
+        journal_silent(base, channel, answer, "peer" if silent_ok else "acp_notification")
     elif answered and answer and answer.strip():
         publish_reply(base, channel, answer, owed=owed, resolved=getattr(answer, "resolved", False))
     elif notice is not None:

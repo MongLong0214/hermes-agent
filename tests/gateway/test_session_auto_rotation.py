@@ -154,10 +154,11 @@ def test_first_canonical_turn_after_auto_rotation_records_and_replays_its_answer
     from tests.agent.test_export_current_turn_boundary import _stub
 
     h = _Harness(ingress, send, monkeypatch, "queue")
-    monkeypatch.setattr("tools.mcp_tool_lifecycle.shutdown_mcp_servers", lambda **kwargs: None)
-    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", lambda: [])
-    monkeypatch.setattr("tools.mcp_tool_discovery.mcp_servers_not_connected", lambda: [])
-    monkeypatch.setattr("tools.mcp_tool_agent.reprobe_tool_availability", lambda: None)
+    monkeypatch.setattr("tools.mcp.runtime.shutdown_mcp_servers", lambda **kwargs: None)
+    monkeypatch.setattr("tools.mcp.manager.retry_mcp_connections_now", lambda: None)
+    monkeypatch.setattr("tools.mcp.manager.discover_mcp_tools", lambda *args, **kwargs: [])
+    monkeypatch.setattr("tools.mcp.manager.mcp_servers_not_connected", lambda: [])
+    monkeypatch.setattr("agent.tool_snapshot.reprobe_tool_availability", lambda: None)
     answer = "answer from the new session"
     completion = MagicMock(side_effect=[_stub(answer), _stub("follow-up answer")])
     real_init = AIAgent.__init__
@@ -177,10 +178,11 @@ def test_first_canonical_turn_after_auto_rotation_records_and_replays_its_answer
         assert await h.runner._rotate_aged_session(h.key)
         new_sid = _session_id(h)
         assert new_sid != old_sid
-        handoff, reload_notice = _transcript(h, new_sid)
+        # v1.0.8's /reload-mcp queues its notice on cached agents instead of writing a transcript row,
+        # so the handoff alone opens the new session ahead of the first canonical prompt.
+        [handoff] = _transcript(h, new_sid)
         assert handoff["display_kind"] == "session_rotation_handoff"
         assert _STATE_SUMMARY in handoff["content"]
-        assert "MCP servers have been reloaded" in reload_notice["content"]
 
         monkeypatch.setattr(AIAgent, "__init__", init)
         monkeypatch.setattr(run_agent, "AIAgent", AIAgent)
@@ -195,7 +197,7 @@ def test_first_canonical_turn_after_auto_rotation_records_and_replays_its_answer
                    for receipt in ingress.receipts())
 
         [first_prompt] = [m["content"] for m in completion.call_args.kwargs["messages"] if m["role"] == "user"]
-        assert handoff["content"] in first_prompt and reload_notice["content"] in first_prompt
+        assert handoff["content"] in first_prompt
         assert "[Canonical event principal=peer " in first_prompt
         assert "old session question" not in first_prompt and _TERMINAL not in first_prompt
         assert await send(event_id="follow-up", text="cto: follow-up") == (
@@ -602,6 +604,32 @@ def test_rotation_reuses_the_last_compaction_summary_without_waiting_on_the_mode
     assert elapsed < 5, f"rotation waited {elapsed:.1f}s"
     assert "> Atlas PR #42 is open; the owner asked to hold the release." in handoff["content"]
     assert "- owner: Please check run 17" in handoff["content"]
+    rotation_summary.assert_not_awaited()
+
+
+def test_rotation_carries_the_data_use_of_the_summary_it_reuses(ingress, send, monkeypatch, rotation_summary):
+    """A compaction summary keeps the data_use of what it summarized (v1.0.8); the handoff that carries
+    that summary into the new session keeps it too, so the new session's model calls still honor it."""
+    from agent.context_compressor import SUMMARY_PREFIX
+    from agent.message_metadata import stamp_data_use
+
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
+    summary_row = {"role": "user", "content": SUMMARY_PREFIX + "\nThe inbox holds payroll mail."}
+    stamp_data_use(summary_row, ["no_training"])
+
+    async def exercise():
+        await h.warm()
+        old_sid = _session_id(h)
+        _append_rows(_store(h), old_sid, [summary_row])
+        _age(h)
+        assert await h.runner._rotate_aged_session(h.key)
+        [handoff] = _transcript(h, _session_id(h))
+        return handoff
+
+    handoff = asyncio.run(exercise())
+    assert "> The inbox holds payroll mail." in handoff["content"]
+    assert (handoff.get("display_metadata") or {}).get("data_use") == ["no_training"]
     rotation_summary.assert_not_awaited()
 
 

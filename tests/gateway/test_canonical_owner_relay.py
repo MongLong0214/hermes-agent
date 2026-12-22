@@ -93,7 +93,7 @@ def _relay(original=_OWNER_TEXT, *, session=_CTO_SESSION, record=_RECORD, stamp=
 
 def _watch(ingress):
     """What each turn ran under: its agent principal, and whether the approval gates saw a peer turn."""
-    from tools.approval_context import is_peer_turn
+    from approval.context import is_peer_turn
     seen = []
     ingress.actor.during_turn = lambda: seen.append(
         (getattr(ingress.actor, "_turn_principal", None), is_peer_turn()))
@@ -676,7 +676,7 @@ def test_an_action_needing_approval_in_a_relayed_owner_turn_is_refused_never_put
         ingress, send, monkeypatch):
     """Under manual approvals, an action that would ask the owner is refused outright in the relayed turn:
     a definitive result for the thread, no pending approval. The owner's own turns still ask."""
-    from tools import approval, approval_context
+    from approval import context as approval_context, gate as approval
     _entitle()
     _transcript(_owner_record())
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
@@ -697,7 +697,7 @@ def test_an_action_needing_approval_in_a_relayed_owner_turn_is_refused_never_put
 def test_no_consent_path_asks_the_owner_inside_a_relayed_owner_turn(ingress, send, tmp_path, surface):
     """Review r2: a protected instruction-file write and an MCP elicitation, like any approval, are refused
     outright in a relayed owner turn: nothing is queued and the owner is never notified."""
-    from tools import approval, approval_context
+    from approval import context as approval_context, gate as approval
     _entitle()
     _transcript(_owner_record())
     prompts, results = [], []
@@ -707,10 +707,10 @@ def test_no_consent_path_asks_the_owner_inside_a_relayed_owner_turn(ingress, sen
     def during_turn():
         assert approval_context.is_relayed_owner_turn()
         if surface == "protected_file":
-            from tools.file_tools import write_file_tool
+            from tools.builtin.files.tool import write_file_tool
             results.append(write_file_tool(str(tmp_path / "AGENTS.md"), "example", task_id=ingress.entry.session_id))
         else:
-            from tools.approval_prompt import request_elicitation_consent
+            from approval.prompt import request_elicitation_consent
             results.append(request_elicitation_consent("Authorize action", "Confirm action"))
     ingress.actor.during_turn = during_turn
     try:
@@ -730,9 +730,9 @@ def test_a_failed_relayed_turn_never_reports_no_side_effects_after_its_owner_too
         ingress, send, tmp_path, via):
     """Review r2: the owner tools a relayed turn dispatches are its receipt's side effects, and a turn that
     recorded none still reports them unknown, never none."""
-    import tools.file_tools  # noqa: F401 - registers write_file
+    import tools.builtin.files.tool  # noqa: F401 - registers write_file
     from model_tools import handle_function_call
-    from tools.file_tools import write_file_tool
+    from tools.builtin.files.tool import write_file_tool
     _entitle()
     _transcript(_owner_record())
     target = tmp_path / "product-output.txt"

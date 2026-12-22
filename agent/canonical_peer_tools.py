@@ -194,7 +194,7 @@ def _active_policy(agent: Any = None) -> Optional[_Policy]:
 def _native_handler(policy: _Policy, name: str) -> Any:
     """The handler registered for ``name`` now, when it is a native tool handler of the configured
     MCP server that runs without approval; else None."""
-    from tools.mcp_tool_handlers import mcp_tool_origin
+    from tools.mcp.handlers import mcp_tool_origin
 
     origin = mcp_tool_origin(name)
     return origin[2] if origin is not None and origin[0] == policy.server and not origin[1] else None
@@ -225,7 +225,7 @@ def _scoped_run(handler: Any, scope: Any, canonical: str) -> Callable:
     while the identity fence holds."""
 
     def run(args: Any, **kwargs: Any) -> Any:
-        from model_tools import _run_async
+        from tools.context import run_async
         from tools.image_source import scoped_media
         from tools.registry import tool_error
 
@@ -237,7 +237,7 @@ def _scoped_run(handler: Any, scope: Any, canonical: str) -> Callable:
             with scoped_media(scope):
                 return await handler(args, **kwargs)
 
-        return _run_async(scoped())
+        return run_async(scoped())
 
     return run
 
@@ -269,7 +269,7 @@ def _fence_holds(grant: PeerToolGrant) -> bool:
 def _check(policy: _Policy, name: str, args: Any) -> Optional[list]:
     """The :class:`PinnedCall` list an allowed call needs (``[]`` for discovery), or None."""
     from tools.arg_coercion import coerce_tool_args
-    from tools.tool_search import TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, normalize_tool_call_entries
+    from tools.deferral import TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME, normalize_tool_call_entries
 
     if not isinstance(args, Mapping):
         return None
@@ -436,7 +436,7 @@ def claim_pinned_call(tool: str, args: Any, handler: Any) -> Optional[PinClaim]:
 def scope_discovery_defs(tool_defs: Iterable[dict]) -> list:
     """The tool defs the bridge may search, describe or call: unchanged outside a peer turn; in one,
     only the allowed tools (none without an active grant)."""
-    from tools.approval_context import is_peer_turn
+    from approval.context import is_peer_turn
 
     if not is_peer_turn():
         return list(tool_defs)

@@ -12,8 +12,9 @@ import sqlite3
 import pytest
 
 from tests.persistence_sqlite.fence.fork_store import (
-    AUTHORITY_GOVERNED, CORE_GOVERNED, CURRENT_STAMP, FORK_STAMP, TARGET_GOVERNED, build_store, connect_as,
-    expected_fences, fence_triggers, isolate_home, open_as_gateway, read_ro, stored, tables_present,
+    AUTHORITY_GOVERNED, CORE_GOVERNED, CURRENT_STAMP, FORK_STAMP, TARGET_GOVERNED, UPSTREAM_SCHEMA, V35_GOVERNED,
+    build_store, connect_as, expected_fences, fence_triggers, isolate_home, open_as_gateway, read_ro, stored,
+    tables_present,
 )
 
 # Governed tables a fixture can leave empty: seeded at this build's generation so the UPDATE and
@@ -36,6 +37,9 @@ _SEED_EMPTY_GOVERNED = (
     "VALUES ('seed-exec', 1, 'd', '{}')",
     "INSERT OR IGNORE INTO resumable_subagents (subagent_id, state, record_json, created_at, updated_at) "
     "VALUES ('seed-sub', 'stopped', '{}', 1.0, 1.0)",
+    "INSERT OR IGNORE INTO sessions_change_journal (revision, session_id) VALUES (999999, 'fx-alpha')",
+    "INSERT OR IGNORE INTO tool_attempts (request_row, call_uid, attempt_uid) "
+    "SELECT id, 'seed-call', 'seed-attempt' FROM messages ORDER BY id LIMIT 1",
 )
 
 
@@ -109,9 +113,10 @@ def test_after_conversion_only_this_generation_writes_a_governed_table(tmp_path,
     finally:
         seeder.close()
 
-    governed = [t for t in CORE_GOVERNED + AUTHORITY_GOVERNED + TARGET_GOVERNED if t in tables_present(db_path)]
+    every = CORE_GOVERNED + AUTHORITY_GOVERNED + TARGET_GOVERNED + V35_GOVERNED
+    governed = [t for t in every if t in tables_present(db_path)]
     assert stored(db_path) == CURRENT_STAMP
-    assert governed == list(CORE_GOVERNED + AUTHORITY_GOVERNED + TARGET_GOVERNED)
+    assert governed == list(every)
     assert fence_triggers(db_path) == expected_fences(db_path, CURRENT_STAMP)
 
     expected_error = sqlite3.IntegrityError if generation is not None else sqlite3.OperationalError
@@ -132,7 +137,7 @@ def test_after_conversion_only_this_generation_writes_a_governed_table(tmp_path,
     assert len(refused) == 3 * len(governed)
 
 
-@pytest.mark.parametrize("kind", ["upstream30", "upstream33", "fresh"])
+@pytest.mark.parametrize("kind", ["upstream30", "upstream33", "upstream34", "fresh"])
 def test_upstream_and_fresh_stores_reach_the_fenced_stamp(tmp_path, monkeypatch, kind):
     from persistence.sqlite import _schema
     from persistence.sqlite._holder import StoreHolder
@@ -152,9 +157,11 @@ def test_upstream_and_fresh_stores_reach_the_fenced_stamp(tmp_path, monkeypatch,
 
     assert stored(db_path) == CURRENT_STAMP
     # Plain upstream stores carry no fork authority tables, so the fences cover the core and target sets.
-    assert fence_triggers(db_path) == expected_fences(db_path, CURRENT_STAMP, CORE_GOVERNED + TARGET_GOVERNED)
+    assert fence_triggers(db_path) == expected_fences(
+        db_path, CURRENT_STAMP, CORE_GOVERNED + TARGET_GOVERNED + V35_GOVERNED)
     # The data migrations start from the upstream store's own logical schema, then from this build's.
-    assert gates == ({"upstream30": [30, 33], "upstream33": [33, 33], "fresh": [33]}[kind])
+    assert gates == ({"upstream30": [30, UPSTREAM_SCHEMA], "upstream33": [33, UPSTREAM_SCHEMA],
+                      "upstream34": [34, UPSTREAM_SCHEMA], "fresh": [UPSTREAM_SCHEMA]}[kind])
     assert read_ro(db_path, "SELECT value FROM state_meta WHERE key = 'fts_storage_version'") == [
         (str(FTS_STORAGE_VERSION),)]
 
@@ -173,7 +180,8 @@ def test_a_store_whose_fences_a_table_rebuild_dropped_gets_them_back(tmp_path, m
 
     StoreHolder(db_path).close()
 
-    assert fence_triggers(db_path) == expected_fences(db_path, CURRENT_STAMP, CORE_GOVERNED + TARGET_GOVERNED)
+    assert fence_triggers(db_path) == expected_fences(
+        db_path, CURRENT_STAMP, CORE_GOVERNED + TARGET_GOVERNED + V35_GOVERNED)
     assert stored(db_path) == CURRENT_STAMP
 
 

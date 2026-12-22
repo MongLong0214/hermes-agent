@@ -1,0 +1,637 @@
+{
+ "build_commit": "8ef147376e3f8d19e6c612c794ce66e4eba9acf0",
+ "sqlite_version": "3.53.1",
+ "generated_by": "scripts/state_fence/gen_own1033_fixture.py",
+ "objects": [
+  [
+   "table",
+   "schema_version",
+   "schema_version",
+   "CREATE TABLE schema_version (\n    version INTEGER NOT NULL\n)"
+  ],
+  [
+   "table",
+   "system_prompts",
+   "system_prompts",
+   "CREATE TABLE system_prompts (\n    hash TEXT PRIMARY KEY,\n    prompt TEXT NOT NULL\n)"
+  ],
+  [
+   "table",
+   "sessions",
+   "sessions",
+   "CREATE TABLE sessions (\n    id TEXT PRIMARY KEY,\n    runtime_revision INTEGER NOT NULL DEFAULT 0,\n    runtime_generation INTEGER NOT NULL DEFAULT 0,\n    source TEXT NOT NULL,\n    created_source TEXT,\n    user_id TEXT,\n    session_key TEXT,\n    chat_id TEXT,\n    chat_type TEXT,\n    thread_id TEXT,\n    display_name TEXT,\n    origin_json TEXT,\n    expiry_finalized INTEGER DEFAULT 0,\n    model TEXT,\n    model_config TEXT,\n    system_prompt TEXT,\n    system_prompt_hash TEXT,\n    parent_session_id TEXT,\n    started_at REAL NOT NULL,\n    ended_at REAL,\n    end_reason TEXT,\n    message_count INTEGER DEFAULT 0,\n    tool_call_count INTEGER DEFAULT 0,\n    input_tokens INTEGER DEFAULT 0,\n    output_tokens INTEGER DEFAULT 0,\n    cache_read_tokens INTEGER DEFAULT 0,\n    cache_write_tokens INTEGER DEFAULT 0,\n    reasoning_tokens INTEGER DEFAULT 0,\n    cwd TEXT,\n    git_branch TEXT,\n    git_repo_root TEXT,\n    git_metadata_generation INTEGER NOT NULL DEFAULT 0,\n    billing_provider TEXT,\n    billing_base_url TEXT,\n    billing_mode TEXT,\n    estimated_cost_usd REAL,\n    actual_cost_usd REAL,\n    cost_status TEXT,\n    cost_source TEXT,\n    pricing_version TEXT,\n    title TEXT,\n    title_source TEXT,\n    last_activity_at REAL,\n    last_activity_description TEXT,\n    last_activity_provenance TEXT,\n    api_call_count INTEGER DEFAULT 0,\n    handoff_state TEXT,\n    handoff_platform TEXT,\n    handoff_error TEXT,\n    compression_failure_cooldown_until REAL,\n    compression_failure_error TEXT,\n    compression_fallback_streak INTEGER NOT NULL DEFAULT 0,\n    compression_ineffective_count INTEGER NOT NULL DEFAULT 0,\n    compression_recovery_deadline REAL,\n    compression_overload_streak INTEGER NOT NULL DEFAULT 0,\n    profile_name TEXT,\n    transport_profile TEXT,\n    rewind_count INTEGER NOT NULL DEFAULT 0,\n    archived INTEGER NOT NULL DEFAULT 0,\n    auto_archived INTEGER NOT NULL DEFAULT 0,\n    pinned INTEGER NOT NULL DEFAULT 0,\n    hidden INTEGER NOT NULL DEFAULT 0,\n    last_read_at REAL,\n    tool_names TEXT,\n    transcript_revision INTEGER NOT NULL DEFAULT 0,\n    prompt_cache_clock TEXT,\n    FOREIGN KEY (parent_session_id) REFERENCES sessions(id),\n    FOREIGN KEY (system_prompt_hash) REFERENCES system_prompts(hash)\n)"
+  ],
+  [
+   "table",
+   "messages",
+   "messages",
+   "CREATE TABLE messages (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    session_id TEXT NOT NULL REFERENCES sessions(id),\n    role TEXT NOT NULL,\n    content TEXT,\n    tool_call_id TEXT,\n    tool_calls TEXT,\n    tool_name TEXT,\n    effect_disposition TEXT,\n    timestamp REAL NOT NULL,\n    token_count INTEGER,\n    finish_reason TEXT,\n    reasoning TEXT,\n    reasoning_content TEXT,\n    reasoning_details TEXT,\n    codex_reasoning_items TEXT,\n    codex_message_items TEXT,\n    platform_message_id TEXT,\n    observed INTEGER DEFAULT 0,\n    _compressed_summary INTEGER NOT NULL DEFAULT 0,\n    active INTEGER NOT NULL DEFAULT 1,\n    compacted INTEGER NOT NULL DEFAULT 0,\n    api_content TEXT,\n    display_kind TEXT,\n    display_metadata TEXT,\n    display_identity BLOB,\n    display_order INTEGER,\n    message_uid TEXT,\n    absorbed_message_uids TEXT,\n    tool_call_uids TEXT,\n    tool_call_uid TEXT\n)"
+  ],
+  [
+   "table",
+   "session_model_usage",
+   "session_model_usage",
+   "CREATE TABLE session_model_usage (\n    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,\n    model TEXT NOT NULL,\n    billing_provider TEXT NOT NULL DEFAULT '',\n    billing_base_url TEXT NOT NULL DEFAULT '',\n    billing_mode TEXT NOT NULL DEFAULT '',\n    task TEXT NOT NULL DEFAULT '',\n    api_call_count INTEGER NOT NULL DEFAULT 0,\n    input_tokens INTEGER NOT NULL DEFAULT 0,\n    output_tokens INTEGER NOT NULL DEFAULT 0,\n    cache_read_tokens INTEGER NOT NULL DEFAULT 0,\n    cache_write_tokens INTEGER NOT NULL DEFAULT 0,\n    reasoning_tokens INTEGER NOT NULL DEFAULT 0,\n    estimated_cost_usd REAL NOT NULL DEFAULT 0,\n    actual_cost_usd REAL NOT NULL DEFAULT 0,\n    cost_status TEXT,\n    cost_source TEXT,\n    first_seen REAL,\n    last_seen REAL,\n    PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)\n)"
+  ],
+  [
+   "table",
+   "runtime_epoch",
+   "runtime_epoch",
+   "CREATE TABLE runtime_epoch (\n    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\n    epoch INTEGER NOT NULL CHECK (epoch > 0),\n    instance_id TEXT NOT NULL\n)"
+  ],
+  [
+   "table",
+   "session_admissions",
+   "session_admissions",
+   "CREATE TABLE session_admissions (\n    seq INTEGER PRIMARY KEY AUTOINCREMENT,\n    admission_id TEXT NOT NULL UNIQUE,\n    request_id TEXT NOT NULL,\n    principal_id TEXT NOT NULL,\n    target_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,\n    lineage_json TEXT NOT NULL,\n    payload_json TEXT NOT NULL,\n    payload_digest TEXT NOT NULL,\n    intent TEXT NOT NULL CHECK (intent IN ('queue','steer','redirect')),\n    status TEXT NOT NULL CHECK (status IN ('queued','started','unknown','terminal')),\n    outcome TEXT,\n    owner_epoch INTEGER,\n    generation INTEGER,\n    UNIQUE (principal_id, target_session_id, request_id),\n    CHECK (status != 'started' OR (owner_epoch IS NOT NULL AND generation IS NOT NULL))\n)"
+  ],
+  [
+   "index",
+   "session_admissions_pending",
+   "session_admissions",
+   "CREATE INDEX session_admissions_pending\n    ON session_admissions(target_session_id, status, seq)"
+  ],
+  [
+   "index",
+   "idx_session_admissions_cron_request",
+   "session_admissions",
+   "CREATE INDEX idx_session_admissions_cron_request\n    ON session_admissions(principal_id, request_id, target_session_id) WHERE principal_id = 'cron-owner'"
+  ],
+  [
+   "table",
+   "worker_executions",
+   "worker_executions",
+   "CREATE TABLE worker_executions (\n    execution_id TEXT PRIMARY KEY,\n    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,\n    kind TEXT NOT NULL CHECK (kind IN ('cron','child','compute','kanban')),\n    owner_epoch INTEGER NOT NULL,\n    generation INTEGER NOT NULL,\n    status TEXT NOT NULL CHECK (status IN ('registered','running','unknown','terminal')),\n    adoption_digest TEXT NOT NULL,\n    last_sequence INTEGER NOT NULL DEFAULT 0 CHECK (last_sequence >= 0)\n)"
+  ],
+  [
+   "index",
+   "idx_worker_executions_session_status",
+   "worker_executions",
+   "CREATE INDEX idx_worker_executions_session_status\n    ON worker_executions(session_id, status)"
+  ],
+  [
+   "table",
+   "worker_receipts",
+   "worker_receipts",
+   "CREATE TABLE worker_receipts (\n    execution_id TEXT NOT NULL REFERENCES worker_executions(execution_id) ON DELETE RESTRICT,\n    sequence INTEGER NOT NULL CHECK (sequence > 0),\n    payload_digest TEXT NOT NULL,\n    result_json TEXT NOT NULL,\n    PRIMARY KEY (execution_id, sequence)\n)"
+  ],
+  [
+   "table",
+   "state_meta",
+   "state_meta",
+   "CREATE TABLE state_meta (\n    key TEXT PRIMARY KEY,\n    value TEXT\n)"
+  ],
+  [
+   "table",
+   "gateway_routing",
+   "gateway_routing",
+   "CREATE TABLE gateway_routing (\n    scope TEXT NOT NULL DEFAULT '',\n    session_key TEXT NOT NULL,\n    entry_json TEXT NOT NULL,\n    updated_at REAL NOT NULL,\n    PRIMARY KEY (scope, session_key)\n)"
+  ],
+  [
+   "table",
+   "gateway_hygiene_state",
+   "gateway_hygiene_state",
+   "CREATE TABLE gateway_hygiene_state (\n    session_key TEXT PRIMARY KEY,\n    failure_streak INTEGER NOT NULL DEFAULT 0\n)"
+  ],
+  [
+   "table",
+   "conversation_generations",
+   "conversation_generations",
+   "CREATE TABLE conversation_generations (\n    source TEXT NOT NULL,\n    session_key TEXT NOT NULL,\n    generation INTEGER NOT NULL DEFAULT 0,\n    PRIMARY KEY (source, session_key)\n)"
+  ],
+  [
+   "table",
+   "gateway_heartbeats",
+   "gateway_heartbeats",
+   "CREATE TABLE gateway_heartbeats (\n    backend_id TEXT PRIMARY KEY,\n    pid INTEGER NOT NULL,\n    started_at REAL NOT NULL,\n    last_heartbeat REAL NOT NULL,\n    profile TEXT NOT NULL DEFAULT '',\n    host TEXT NOT NULL DEFAULT ''\n)"
+  ],
+  [
+   "table",
+   "compression_locks",
+   "compression_locks",
+   "CREATE TABLE compression_locks (\n    session_id TEXT PRIMARY KEY,\n    holder TEXT NOT NULL,\n    acquired_at REAL NOT NULL,\n    expires_at REAL NOT NULL\n)"
+  ],
+  [
+   "table",
+   "session_turn_leases",
+   "session_turn_leases",
+   "CREATE TABLE session_turn_leases (\n    conversation_id TEXT PRIMARY KEY,\n    holder TEXT NOT NULL,\n    acquired_at REAL NOT NULL,\n    expires_at REAL NOT NULL\n)"
+  ],
+  [
+   "table",
+   "async_delegations",
+   "async_delegations",
+   "CREATE TABLE async_delegations (\n    delegation_id TEXT PRIMARY KEY,\n    origin_session TEXT NOT NULL,\n    origin_ui_session_id TEXT NOT NULL DEFAULT '',\n    parent_session_id TEXT,\n    state TEXT NOT NULL,\n    dispatched_at REAL NOT NULL,\n    completed_at REAL,\n    updated_at REAL NOT NULL,\n    event_json TEXT,\n    result_json TEXT,\n    delivery_state TEXT NOT NULL DEFAULT 'pending',\n    delivery_attempts INTEGER NOT NULL DEFAULT 0,\n    delivered_at REAL,\n    owner_pid INTEGER,\n    owner_started_at INTEGER,\n    task_json TEXT,\n    -- Owner-side execution fence (unified runtime).\n    owner_execution_id TEXT,\n    delivery_claim TEXT,\n    delivery_claimed_at REAL,\n    -- Mirrors the delegation tool's own CREATE TABLE (tools/async_delegation.py\n    -- _initialize_schema). Keeping the canonical fresh-install shape identical\n    -- to the tool's avoids a silent schema drift: the tool's lazy\n    -- ALTER TABLE ADD COLUMN used to be the only source of this column, so two\n    -- databases at the same schema_version had different\n    -- async_delegations shapes depending on whether the delegation tool had\n    -- ever run, breaking rebuild/replay pipelines that reconstruct state.db\n    -- from the canonical schema (#94691).\n    origin_session_id TEXT NOT NULL DEFAULT ''\n)"
+  ],
+  [
+   "table",
+   "resumable_subagents",
+   "resumable_subagents",
+   "CREATE TABLE resumable_subagents (\n    subagent_id TEXT PRIMARY KEY,\n    state TEXT NOT NULL,\n    pinned INTEGER NOT NULL DEFAULT 0,\n    stop_cause TEXT,\n    owner_pid INTEGER,\n    owner_started_at INTEGER,\n    record_json TEXT NOT NULL,\n    created_at REAL NOT NULL,\n    updated_at REAL NOT NULL,\n    expires_at REAL\n)"
+  ],
+  [
+   "index",
+   "idx_sessions_source",
+   "sessions",
+   "CREATE INDEX idx_sessions_source ON sessions(source)"
+  ],
+  [
+   "index",
+   "idx_sessions_source_id",
+   "sessions",
+   "CREATE INDEX idx_sessions_source_id ON sessions(source, id)"
+  ],
+  [
+   "index",
+   "idx_sessions_parent",
+   "sessions",
+   "CREATE INDEX idx_sessions_parent ON sessions(parent_session_id)"
+  ],
+  [
+   "index",
+   "idx_sessions_started",
+   "sessions",
+   "CREATE INDEX idx_sessions_started ON sessions(started_at DESC)"
+  ],
+  [
+   "index",
+   "idx_messages_session",
+   "messages",
+   "CREATE INDEX idx_messages_session ON messages(session_id, timestamp)"
+  ],
+  [
+   "index",
+   "idx_messages_session_id",
+   "messages",
+   "CREATE INDEX idx_messages_session_id ON messages(session_id, id)"
+  ],
+  [
+   "index",
+   "idx_messages_assistant_calls_by_session",
+   "messages",
+   "CREATE INDEX idx_messages_assistant_calls_by_session\n    ON messages(session_id)\n    WHERE role = 'assistant' AND tool_calls IS NOT NULL"
+  ],
+  [
+   "index",
+   "idx_compression_locks_expires",
+   "compression_locks",
+   "CREATE INDEX idx_compression_locks_expires ON compression_locks(expires_at)"
+  ],
+  [
+   "index",
+   "idx_session_turn_leases_expires",
+   "session_turn_leases",
+   "CREATE INDEX idx_session_turn_leases_expires ON session_turn_leases(expires_at)"
+  ],
+  [
+   "index",
+   "idx_session_model_usage_session",
+   "session_model_usage",
+   "CREATE INDEX idx_session_model_usage_session ON session_model_usage(session_id)"
+  ],
+  [
+   "index",
+   "idx_session_model_usage_model",
+   "session_model_usage",
+   "CREATE INDEX idx_session_model_usage_model ON session_model_usage(model)"
+  ],
+  [
+   "index",
+   "idx_async_delegations_delivery",
+   "async_delegations",
+   "CREATE INDEX idx_async_delegations_delivery\n    ON async_delegations(delivery_state, completed_at)"
+  ],
+  [
+   "index",
+   "idx_messages_platform_msg_id",
+   "messages",
+   "CREATE INDEX idx_messages_platform_msg_id ON messages(session_id, platform_message_id) WHERE platform_message_id IS NOT NULL"
+  ],
+  [
+   "trigger",
+   "sessions_runtime_ledger_delete_guard",
+   "sessions",
+   "CREATE TRIGGER sessions_runtime_ledger_delete_guard\nBEFORE DELETE ON sessions\nWHEN EXISTS (SELECT 1 FROM session_admissions WHERE target_session_id = old.id)\n  OR EXISTS (SELECT 1 FROM worker_executions WHERE session_id = old.id)\nBEGIN\n    SELECT RAISE(ABORT, 'Refused to delete a session that has gateway runtime history: state.db was upgraded by a newer Hermes, and this older Hermes cannot delete such sessions. Downgrading is unsupported. Run hermes update to go back to the newer release, or restore the pre-update snapshot: https://hermes-agent.nousresearch.com/docs/getting-started/updating#rolling-back-to-an-older-release');\nEND"
+  ],
+  [
+   "trigger",
+   "messages_transcript_revision_update",
+   "messages",
+   "CREATE TRIGGER messages_transcript_revision_update\nAFTER UPDATE OF role, content, api_content, tool_calls, tool_call_id, tool_name, reasoning, reasoning_content,\n    reasoning_details ON messages\nBEGIN\n    -- An in-place rewrite (prompt expansion, multimodal context, a redaction) moves neither the\n    -- active row count nor the highest id; this write-side revision is what a transcript-derived\n    -- cache keys on (conversation_revision). Whoever wrote the row, old builds included.\n    UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = new.session_id;\nEND"
+  ],
+  [
+   "trigger",
+   "messages_display_revision_update",
+   "messages",
+   "CREATE TRIGGER messages_display_revision_update\nAFTER UPDATE OF codex_reasoning_items, codex_message_items, display_kind, display_metadata ON messages\nBEGIN\n    -- A reaction, a display rewrite or checkpoint pruning: a transcript poller's cursor\n    -- (transcript_cursor_state) keys on these too. Its own name, so an older build's open, which\n    -- recreates the trigger above with that build's column list, leaves this one in place.\n    UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = new.session_id;\nEND"
+  ],
+  [
+   "index",
+   "idx_messages_session_active",
+   "messages",
+   "CREATE INDEX idx_messages_session_active\n    ON messages(session_id, active, timestamp)"
+  ],
+  [
+   "index",
+   "idx_messages_display_page",
+   "messages",
+   "CREATE INDEX idx_messages_display_page\n    ON messages(session_id, display_order, active DESC, id DESC)\n    WHERE active = 1 OR compacted = 1"
+  ],
+  [
+   "index",
+   "idx_messages_display_backfill",
+   "messages",
+   "CREATE INDEX idx_messages_display_backfill\n    ON messages(session_id) WHERE (display_order IS NULL OR display_identity IS NULL)\n    AND (active = 1 OR compacted = 1)"
+  ],
+  [
+   "index",
+   "idx_messages_display_identity",
+   "messages",
+   "CREATE INDEX idx_messages_display_identity\n    ON messages(session_id, display_identity, display_order)\n    WHERE display_identity IS NOT NULL AND (active = 1 OR compacted = 1)"
+  ],
+  [
+   "trigger",
+   "messages_message_uid_insert",
+   "messages",
+   "CREATE TRIGGER messages_message_uid_insert\nAFTER INSERT ON messages WHEN new.message_uid IS NULL\nBEGIN\n    -- Every row carries a message_uid, whoever wrote it: a build that predates the column binds NULL, so\n    -- the store mints one on its behalf (the current build always binds a uid; this never fires for it).\n    -- The note lives inside the body: a comment before DROP/CREATE would defeat the settled-trigger skip.\n    UPDATE messages SET message_uid = lower(hex(randomblob(16))) WHERE id = new.id;\nEND"
+  ],
+  [
+   "trigger",
+   "messages_display_order_insert",
+   "messages",
+   "CREATE TRIGGER messages_display_order_insert\nAFTER INSERT ON messages WHEN new.display_order IS NULL\nBEGIN\n    UPDATE messages SET display_order = COALESCE((\n        SELECT display_order FROM messages\n        WHERE session_id = new.session_id AND id <> new.id\n          AND (active = 1 OR compacted = 1)\n          AND display_identity = new.display_identity AND display_order IS NOT NULL\n        ORDER BY display_order LIMIT 1\n    ), new.id) WHERE id = new.id;\nEND"
+  ],
+  [
+   "trigger",
+   "messages_display_visibility_update",
+   "messages",
+   "CREATE TRIGGER messages_display_visibility_update\nAFTER UPDATE OF active, compacted ON messages\nWHEN (new.active = 1 OR new.compacted = 1) <> (old.active = 1 OR old.compacted = 1)\nBEGIN\n    UPDATE messages SET display_order = MIN(new.id, COALESCE((\n        SELECT display_order FROM messages\n        WHERE session_id = new.session_id AND id <> new.id\n          AND (active = 1 OR compacted = 1)\n          AND display_identity = new.display_identity AND display_order IS NOT NULL\n        ORDER BY display_order LIMIT 1\n    ), new.id)) WHERE id = new.id\n      AND (new.active = 1 OR new.compacted = 1);\n    UPDATE messages SET display_order = (SELECT display_order FROM messages WHERE id = new.id)\n    WHERE session_id = new.session_id AND id <> new.id AND (active = 1 OR compacted = 1)\n      AND display_identity = new.display_identity\n      AND (new.active = 1 OR new.compacted = 1);\n    UPDATE messages SET display_order = (\n        SELECT MIN(peer.id) FROM messages AS peer\n        WHERE peer.session_id = old.session_id AND (peer.active = 1 OR peer.compacted = 1)\n          AND peer.display_identity = old.display_identity\n    ) WHERE session_id = old.session_id AND (active = 1 OR compacted = 1)\n      AND display_identity = old.display_identity\n      AND NOT (new.active = 1 OR new.compacted = 1);\nEND"
+  ],
+  [
+   "trigger",
+   "messages_display_identity_update",
+   "messages",
+   "CREATE TRIGGER messages_display_identity_update\nAFTER UPDATE OF role, content, timestamp, tool_call_id, tool_calls, tool_name,\n                display_kind ON messages\nWHEN new.role IS NOT old.role\n  OR new.content IS NOT old.content\n  OR new.timestamp IS NOT old.timestamp\n  OR new.tool_call_id IS NOT old.tool_call_id\n  OR new.tool_calls IS NOT old.tool_calls\n  OR new.tool_name IS NOT old.tool_name\n  OR new.display_kind IS NOT old.display_kind\nBEGIN\n    UPDATE messages SET display_identity = NULL, display_order = NULL\n    WHERE id = new.id OR (\n        session_id = old.session_id AND display_identity = old.display_identity\n        AND (active = 1 OR compacted = 1)\n    );\nEND"
+  ],
+  [
+   "trigger",
+   "messages_display_identity_delete",
+   "messages",
+   "CREATE TRIGGER messages_display_identity_delete\nAFTER DELETE ON messages WHEN old.active = 1 OR old.compacted = 1\nBEGIN\n    UPDATE messages SET display_order = (\n        SELECT MIN(peer.id) FROM messages AS peer\n        WHERE peer.session_id = old.session_id AND (peer.active = 1 OR peer.compacted = 1)\n          AND peer.display_identity = old.display_identity\n    ) WHERE session_id = old.session_id AND (active = 1 OR compacted = 1)\n      AND display_identity = old.display_identity;\nEND"
+  ],
+  [
+   "index",
+   "idx_messages_active_null",
+   "messages",
+   "CREATE INDEX idx_messages_active_null\n    ON messages(active) WHERE active IS NULL"
+  ],
+  [
+   "index",
+   "idx_messages_session_uid",
+   "messages",
+   "CREATE INDEX idx_messages_session_uid\n    ON messages(session_id, message_uid) WHERE active = 1"
+  ],
+  [
+   "index",
+   "idx_sessions_session_key",
+   "sessions",
+   "CREATE INDEX idx_sessions_session_key\n    ON sessions(session_key, started_at DESC)"
+  ],
+  [
+   "index",
+   "idx_sessions_gateway_peer",
+   "sessions",
+   "CREATE INDEX idx_sessions_gateway_peer\n    ON sessions(source, user_id, chat_id, chat_type, thread_id, started_at DESC)"
+  ],
+  [
+   "index",
+   "idx_sessions_handoff_state",
+   "sessions",
+   "CREATE INDEX idx_sessions_handoff_state\n    ON sessions(handoff_state, started_at)"
+  ],
+  [
+   "index",
+   "idx_sessions_system_prompt_hash",
+   "sessions",
+   "CREATE INDEX idx_sessions_system_prompt_hash\n    ON sessions(system_prompt_hash)"
+  ],
+  [
+   "index",
+   "idx_sessions_tool_names",
+   "sessions",
+   "CREATE INDEX idx_sessions_tool_names\n    ON sessions(tool_names)"
+  ],
+  [
+   "index",
+   "idx_sessions_effective_activity",
+   "sessions",
+   "CREATE INDEX idx_sessions_effective_activity\n    ON sessions(COALESCE(last_activity_at, started_at) DESC, started_at DESC)"
+  ],
+  [
+   "index",
+   "idx_sessions_local_created_started",
+   "sessions",
+   "CREATE INDEX idx_sessions_local_created_started\n    ON sessions(created_source, started_at DESC)\n    WHERE source = 'local'"
+  ],
+  [
+   "trigger",
+   "turn_fence_async_delegations_insert",
+   "async_delegations",
+   "CREATE TRIGGER turn_fence_async_delegations_insert BEFORE INSERT ON async_delegations BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_async_delegations_update",
+   "async_delegations",
+   "CREATE TRIGGER turn_fence_async_delegations_update BEFORE UPDATE ON async_delegations BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_async_delegations_delete",
+   "async_delegations",
+   "CREATE TRIGGER turn_fence_async_delegations_delete BEFORE DELETE ON async_delegations BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_compression_locks_insert",
+   "compression_locks",
+   "CREATE TRIGGER turn_fence_compression_locks_insert BEFORE INSERT ON compression_locks BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_compression_locks_update",
+   "compression_locks",
+   "CREATE TRIGGER turn_fence_compression_locks_update BEFORE UPDATE ON compression_locks BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_compression_locks_delete",
+   "compression_locks",
+   "CREATE TRIGGER turn_fence_compression_locks_delete BEFORE DELETE ON compression_locks BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_gateway_routing_insert",
+   "gateway_routing",
+   "CREATE TRIGGER turn_fence_gateway_routing_insert BEFORE INSERT ON gateway_routing BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_gateway_routing_update",
+   "gateway_routing",
+   "CREATE TRIGGER turn_fence_gateway_routing_update BEFORE UPDATE ON gateway_routing BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_gateway_routing_delete",
+   "gateway_routing",
+   "CREATE TRIGGER turn_fence_gateway_routing_delete BEFORE DELETE ON gateway_routing BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_messages_insert",
+   "messages",
+   "CREATE TRIGGER turn_fence_messages_insert BEFORE INSERT ON messages BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_messages_update",
+   "messages",
+   "CREATE TRIGGER turn_fence_messages_update BEFORE UPDATE ON messages BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_messages_delete",
+   "messages",
+   "CREATE TRIGGER turn_fence_messages_delete BEFORE DELETE ON messages BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_session_model_usage_insert",
+   "session_model_usage",
+   "CREATE TRIGGER turn_fence_session_model_usage_insert BEFORE INSERT ON session_model_usage BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_session_model_usage_update",
+   "session_model_usage",
+   "CREATE TRIGGER turn_fence_session_model_usage_update BEFORE UPDATE ON session_model_usage BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_session_model_usage_delete",
+   "session_model_usage",
+   "CREATE TRIGGER turn_fence_session_model_usage_delete BEFORE DELETE ON session_model_usage BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_session_turn_leases_insert",
+   "session_turn_leases",
+   "CREATE TRIGGER turn_fence_session_turn_leases_insert BEFORE INSERT ON session_turn_leases BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_session_turn_leases_update",
+   "session_turn_leases",
+   "CREATE TRIGGER turn_fence_session_turn_leases_update BEFORE UPDATE ON session_turn_leases BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_session_turn_leases_delete",
+   "session_turn_leases",
+   "CREATE TRIGGER turn_fence_session_turn_leases_delete BEFORE DELETE ON session_turn_leases BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_sessions_insert",
+   "sessions",
+   "CREATE TRIGGER turn_fence_sessions_insert BEFORE INSERT ON sessions BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_sessions_update",
+   "sessions",
+   "CREATE TRIGGER turn_fence_sessions_update BEFORE UPDATE ON sessions BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_sessions_delete",
+   "sessions",
+   "CREATE TRIGGER turn_fence_sessions_delete BEFORE DELETE ON sessions BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_system_prompts_insert",
+   "system_prompts",
+   "CREATE TRIGGER turn_fence_system_prompts_insert BEFORE INSERT ON system_prompts BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_system_prompts_update",
+   "system_prompts",
+   "CREATE TRIGGER turn_fence_system_prompts_update BEFORE UPDATE ON system_prompts BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_system_prompts_delete",
+   "system_prompts",
+   "CREATE TRIGGER turn_fence_system_prompts_delete BEFORE DELETE ON system_prompts BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_resumable_subagents_insert",
+   "resumable_subagents",
+   "CREATE TRIGGER turn_fence_resumable_subagents_insert BEFORE INSERT ON resumable_subagents BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_resumable_subagents_update",
+   "resumable_subagents",
+   "CREATE TRIGGER turn_fence_resumable_subagents_update BEFORE UPDATE ON resumable_subagents BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_resumable_subagents_delete",
+   "resumable_subagents",
+   "CREATE TRIGGER turn_fence_resumable_subagents_delete BEFORE DELETE ON resumable_subagents BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_runtime_epoch_insert",
+   "runtime_epoch",
+   "CREATE TRIGGER turn_fence_runtime_epoch_insert BEFORE INSERT ON runtime_epoch BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_runtime_epoch_update",
+   "runtime_epoch",
+   "CREATE TRIGGER turn_fence_runtime_epoch_update BEFORE UPDATE ON runtime_epoch BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_runtime_epoch_delete",
+   "runtime_epoch",
+   "CREATE TRIGGER turn_fence_runtime_epoch_delete BEFORE DELETE ON runtime_epoch BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_session_admissions_insert",
+   "session_admissions",
+   "CREATE TRIGGER turn_fence_session_admissions_insert BEFORE INSERT ON session_admissions BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_session_admissions_update",
+   "session_admissions",
+   "CREATE TRIGGER turn_fence_session_admissions_update BEFORE UPDATE ON session_admissions BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_session_admissions_delete",
+   "session_admissions",
+   "CREATE TRIGGER turn_fence_session_admissions_delete BEFORE DELETE ON session_admissions BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_worker_executions_insert",
+   "worker_executions",
+   "CREATE TRIGGER turn_fence_worker_executions_insert BEFORE INSERT ON worker_executions BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_worker_executions_update",
+   "worker_executions",
+   "CREATE TRIGGER turn_fence_worker_executions_update BEFORE UPDATE ON worker_executions BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_worker_executions_delete",
+   "worker_executions",
+   "CREATE TRIGGER turn_fence_worker_executions_delete BEFORE DELETE ON worker_executions BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_worker_receipts_insert",
+   "worker_receipts",
+   "CREATE TRIGGER turn_fence_worker_receipts_insert BEFORE INSERT ON worker_receipts BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_worker_receipts_update",
+   "worker_receipts",
+   "CREATE TRIGGER turn_fence_worker_receipts_update BEFORE UPDATE ON worker_receipts BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "trigger",
+   "turn_fence_worker_receipts_delete",
+   "worker_receipts",
+   "CREATE TRIGGER turn_fence_worker_receipts_delete BEFORE DELETE ON worker_receipts BEGIN SELECT CASE WHEN typeof(hermes_turn_fence_generation()) != 'integer' OR hermes_turn_fence_generation() != 1033 THEN RAISE(ABORT, 'state DB generation incompatible') END; END"
+  ],
+  [
+   "index",
+   "idx_sessions_title_unique",
+   "sessions",
+   "CREATE UNIQUE INDEX idx_sessions_title_unique ON sessions(title) WHERE title IS NOT NULL"
+  ],
+  [
+   "view",
+   "messages_fts_src",
+   "messages_fts_src",
+   "CREATE VIEW messages_fts_src AS\n    SELECT id,\n           CASE WHEN role = 'tool'\n                THEN substr(COALESCE(content, ''), 1, 8192)\n                ELSE content END AS content,\n           tool_name, tool_calls\n    FROM messages"
+  ],
+  [
+   "table",
+   "messages_fts",
+   "messages_fts",
+   "CREATE VIRTUAL TABLE messages_fts USING fts5(\n    content,\n    tool_name,\n    tool_calls,\n    content='messages_fts_src',\n    content_rowid='id'\n)"
+  ],
+  [
+   "trigger",
+   "messages_fts_insert",
+   "messages",
+   "CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages\nWHEN (new.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta\n                         WHERE key = 'fts_rebuild_high_water'), -1)\n   OR new.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta\n                          WHERE key = 'fts_rebuild_progress'), -1))\nBEGIN\n    INSERT INTO messages_fts(rowid, content, tool_name, tool_calls)\n    VALUES (\n        new.id,\n        CASE WHEN new.role = 'tool'\n         THEN substr(COALESCE(new.content, ''), 1, 8192)\n         ELSE new.content END,\n        new.tool_name,\n        new.tool_calls\n    );\nEND"
+  ],
+  [
+   "trigger",
+   "messages_fts_delete",
+   "messages",
+   "CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages\nWHEN (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta\n                         WHERE key = 'fts_rebuild_high_water'), -1)\n   OR old.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta\n                          WHERE key = 'fts_rebuild_progress'), -1))\nBEGIN\n    INSERT INTO messages_fts(messages_fts, rowid, content, tool_name, tool_calls)\n    VALUES (\n        'delete',\n        old.id,\n        CASE WHEN old.role = 'tool'\n         THEN substr(COALESCE(old.content, ''), 1, 8192)\n         ELSE old.content END,\n        old.tool_name,\n        old.tool_calls\n    );\nEND"
+  ],
+  [
+   "trigger",
+   "messages_fts_update",
+   "messages",
+   "CREATE TRIGGER messages_fts_update\nAFTER UPDATE OF content, tool_name, tool_calls, role ON messages\nWHEN (old.content IS NOT new.content\n    OR old.tool_name IS NOT new.tool_name\n    OR old.tool_calls IS NOT new.tool_calls\n    OR old.role IS NOT new.role)\n   AND (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta\n                           WHERE key = 'fts_rebuild_high_water'), -1)\n     OR old.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta\n                            WHERE key = 'fts_rebuild_progress'), -1))\nBEGIN\n    INSERT INTO messages_fts(messages_fts, rowid, content, tool_name, tool_calls)\n    VALUES (\n        'delete',\n        old.id,\n        CASE WHEN old.role = 'tool'\n         THEN substr(COALESCE(old.content, ''), 1, 8192)\n         ELSE old.content END,\n        old.tool_name,\n        old.tool_calls\n    );\n    INSERT INTO messages_fts(rowid, content, tool_name, tool_calls)\n    VALUES (\n        new.id,\n        CASE WHEN new.role = 'tool'\n         THEN substr(COALESCE(new.content, ''), 1, 8192)\n         ELSE new.content END,\n        new.tool_name,\n        new.tool_calls\n    );\nEND"
+  ],
+  [
+   "view",
+   "messages_fts_trigram_src",
+   "messages_fts_trigram_src",
+   "CREATE VIEW messages_fts_trigram_src AS\n    SELECT m.id, m.role, m.content, m.tool_name\n    FROM messages AS m\n    JOIN sessions AS s ON s.id = m.session_id\n    WHERE m.role <> 'tool' AND s.source NOT IN ('cron', 'subagent') AND json_extract((CASE WHEN json_valid(s.model_config) THEN s.model_config ELSE json_object() END), '$._delegate_from') IS NULL"
+  ],
+  [
+   "table",
+   "messages_fts_trigram",
+   "messages_fts_trigram",
+   "CREATE VIRTUAL TABLE messages_fts_trigram USING fts5(\n    content,\n    tool_name,\n    content='messages_fts_trigram_src',\n    content_rowid='id',\n    tokenize='trigram'\n)"
+  ],
+  [
+   "trigger",
+   "messages_fts_trigram_insert",
+   "messages",
+   "CREATE TRIGGER messages_fts_trigram_insert AFTER INSERT ON messages\nWHEN new.role <> 'tool'\n   AND EXISTS (SELECT 1 FROM sessions\n               WHERE id = new.session_id AND source NOT IN ('cron', 'subagent') AND json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$._delegate_from') IS NULL)\n   AND (new.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta\n                           WHERE key = 'fts_rebuild_high_water'), -1)\n     OR new.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta\n                            WHERE key = 'fts_rebuild_progress'), -1))\nBEGIN\n    INSERT INTO messages_fts_trigram(rowid, content, tool_name)\n    VALUES (new.id, new.content, new.tool_name);\nEND"
+  ],
+  [
+   "trigger",
+   "messages_fts_trigram_delete",
+   "messages",
+   "CREATE TRIGGER messages_fts_trigram_delete AFTER DELETE ON messages\nWHEN old.role <> 'tool'\n   AND EXISTS (SELECT 1 FROM sessions\n               WHERE id = old.session_id AND source NOT IN ('cron', 'subagent') AND json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$._delegate_from') IS NULL)\n   AND (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta\n                           WHERE key = 'fts_rebuild_high_water'), -1)\n     OR old.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta\n                            WHERE key = 'fts_rebuild_progress'), -1))\nBEGIN\n    INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name)\n    VALUES ('delete', old.id, old.content, old.tool_name);\nEND"
+  ],
+  [
+   "trigger",
+   "messages_fts_trigram_update",
+   "messages",
+   "CREATE TRIGGER messages_fts_trigram_update\nAFTER UPDATE OF content, tool_name, role ON messages\nWHEN (old.content IS NOT new.content\n    OR old.tool_name IS NOT new.tool_name\n    OR old.role IS NOT new.role)\n   AND (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta\n                           WHERE key = 'fts_rebuild_high_water'), -1)\n     OR old.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta\n                            WHERE key = 'fts_rebuild_progress'), -1))\nBEGIN\n    INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name)\n    SELECT 'delete', old.id, old.content, old.tool_name\n    WHERE old.role <> 'tool'\n      AND EXISTS (SELECT 1 FROM sessions\n                  WHERE id = old.session_id AND source NOT IN ('cron', 'subagent') AND json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$._delegate_from') IS NULL);\n    INSERT INTO messages_fts_trigram(rowid, content, tool_name)\n    SELECT new.id, new.content, new.tool_name\n    WHERE new.role <> 'tool'\n      AND EXISTS (SELECT 1 FROM sessions\n                  WHERE id = new.session_id AND source NOT IN ('cron', 'subagent') AND json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$._delegate_from') IS NULL);\nEND"
+  ]
+ ]
+}

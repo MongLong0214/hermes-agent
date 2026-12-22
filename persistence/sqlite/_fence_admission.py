@@ -1,8 +1,9 @@
 """Admission for opens that take a store away from the build that wrote it.
 
-Converting the fork's 1030 store, or fencing a plain upstream store in place, locks that store's
-build out of it, and a gateway of that build may still be running on the profile. Every gateway of
-either line holds its home's ``gateway.lock`` flock while it runs, so such an open runs only under a
+Converting the fork's 1030 store, fencing a plain upstream store in place, or upgrading the previous
+build's store of this line in place, locks that store's build out of it, and a gateway of that build may
+still be running on the profile. Every gateway of either line holds its home's ``gateway.lock`` flock
+while it runs, so such an open runs only under a
 maintenance reservation of that lock (``gateway.runtime_ownership.exclusive_maintenance``), and a
 held lock refuses the open before a byte is written. A gateway of this build that owns the profile in
 this process already holds the lock; its own reservation serves.
@@ -46,7 +47,7 @@ class ForwardSchemaMigrationAdmissionError(PermanentStoreError, RuntimeError):
 
 
 def needs_admission(db_path, lineage: StoreLineage) -> bool:
-    return Path(db_path).name == STATE_DB_NAME and (lineage.migratable or lineage.adoptable)
+    return Path(db_path).name == STATE_DB_NAME and (lineage.migratable or lineage.adoptable or lineage.upgradable)
 
 
 def _reservation(home: Path):

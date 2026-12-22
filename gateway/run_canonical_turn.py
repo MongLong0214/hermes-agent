@@ -33,7 +33,7 @@ async def run_owned_turn(
     session_key: str, task_id: str, run_generation: int | None,
 ) -> Any:
     """Run ``work`` on ``agent`` in the turn pool, owning the processes it spawns until it exits."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     # Published on the loop so /stop, /new and eviction reap only processes this turn spawns, even
     # when the interrupt lands before the worker thread starts.
@@ -368,7 +368,7 @@ class _BoundTurn:
         from gateway.owner_relay import DISPLAY_KIND as RELAY_KIND
         from gateway.owner_relay import METADATA_KEY as RELAY_KEY
         from gateway.session_context import clear_session_vars, scoped_current_session_id, set_session_vars
-        from tools.approval_context import (
+        from approval.context import (
             reset_relayed_owner_effects, reset_relayed_owner_turn, reset_turn_principal, set_relayed_owner_effects,
             set_relayed_owner_turn, set_turn_principal)
 

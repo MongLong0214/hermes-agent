@@ -1,4 +1,4 @@
-"""Explicit conversion of the fork's 1030 state.db into this build's 1033 store.
+"""Explicit conversion of the fork's 1030 state.db into this build's store (stamp ``STORED_SCHEMA_VERSION``).
 
 The fork build this line replaces (71c235d6) stamps ``schema_version`` 1030 and fences its tables at
 generation 1030. Upstream's open skips every migration at that stamp (1030 >= 33), so the store can
@@ -12,8 +12,8 @@ store open:
 2. Snapshot: SQLite's backup API copies the store into a staging directory beside it, through a
    connection that writes nothing, with ``PRAGMA data_version`` proving no commit landed during the
    copy. The fork shape and ``integrity_check`` are verified again on the copy.
-3. Build: the target is a fresh store made by this build's own open (the v0.23.5 schema, this
-   build's fences, stamp 1033) in the staging directory.
+3. Build: the target is a fresh store made by this build's own open (this build's schema, this
+   build's fences and stamp) in the staging directory.
 4. Copy: every source table's rows go into the target with rowids kept. A fork-only column is added
    to the target table, a fork-only table, index, view or trigger is recreated from its own DDL, and
    nothing is dropped. Upstream's data migrations above the fork's logical schema 30, and only those,
@@ -76,6 +76,8 @@ logger = logging.getLogger("hermes_state")
 
 CONVERSION_META_KEY = "state_db_conversion:fork1030"
 STAGING_PREFIX = ".state.db.convert-"
+# Named for the first build that converted (stamp 1033) and kept since, so a copy an interrupted attempt of
+# that build left is still recognised as the same database by the next attempt.
 PRE_CONVERSION_INFIX = ".pre-1033-conversion-"
 # Room for the snapshot (kept as the pre-conversion copy), the target (rows plus its rebuilt indexes) and the
 # in-place page copy's rollback journal (the original's overwritten pages), as multiples of the store.
@@ -796,7 +798,7 @@ def _settle_hot_journal(db_path: Path) -> None:
 # ── Entry point ──
 
 def convert_fork_store(db_path) -> ConversionReport:
-    """Convert the fork's 1030 store at *db_path* into this build's 1033 store (see the module docstring).
+    """Convert the fork's 1030 store at *db_path* into this build's store (see the module docstring).
 
     Returns the report; ``converted`` is False when a sibling converted it first. Raises
     IncompatibleSchemaError for a store that is not the fork's exact shape,

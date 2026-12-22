@@ -11,11 +11,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import tools.approval as approval_module
-from tools import approval_context
-from tools.delegate_tool import delegate_task
+import approval.gate as approval_module
+from approval import context as approval_context
+from agent.subagents.spawn import delegate_task
 from tests.agent.test_start_order_gate import _FakeAssistantMsg, _FakeToolCall, _make_agent
-from tests.tools.test_delegate_cost_footer import _make_mock_child, _make_mock_parent
+from tests.agent.subagents.test_delegate_cost_footer import _make_mock_child, _make_mock_parent
 
 
 @pytest.fixture(autouse=True)
@@ -112,14 +112,14 @@ def _granted_peer_tools(monkeypatch, agent, *, grant=True):
     No config file is read for the policy or written."""
     from agent.canonical_peer_tools import PeerToolGrant, bind_grant, reset_grant
     from hermes_cli import config
-    from tools.mcp_tool_handlers import _make_tool_handler
-    from tools.mcp_tool_common import _core
-    from tools.mcp_tool_registration import _forget_mcp_tool_server, _record_tool_trust_metadata, _track_mcp_tool_server
+    from tools.mcp.handlers import (
+        _forget_mcp_tool_server, _make_tool_handler, _record_tool_trust_metadata, _track_mcp_tool_server)
+    from tools.mcp.models import _server_key, get_runtime_store
     from tools.registry import registry
 
     policy = {"binding": "acp-canonical-ceo", "mcp_server": _PEER_SERVER, "read": list(_GRANTED), "mutate": {}}
-    # Discovery records every connected server's trust tier; v0.23.5 reads a server with no record as
-    # untrusted (not in config), whose write tools ask for approval and so are never peer tools.
+    # Discovery records every connected server's trust tier; a server with no record reads its configured
+    # tier (untrusted when it is not in config), whose tools ask for approval and so are never peer tools.
     _record_tool_trust_metadata(_PEER_SERVER, {}, [])
     real_load = config.load_config
     monkeypatch.setattr(config, "load_config", lambda *a, **k: {
@@ -138,7 +138,7 @@ def _granted_peer_tools(monkeypatch, agent, *, grant=True):
         for name in _GRANTED:
             registry.deregister(name)
             _forget_mcp_tool_server(name)
-        _core._server_trust_levels.pop(_PEER_SERVER, None)
+        get_runtime_store().trust_levels.pop(_server_key(_PEER_SERVER), None)
 
 
 def _concurrent_agent(monkeypatch):
@@ -203,15 +203,15 @@ def test_batch_delegate_children_inherit_the_turn_principal(principal, expected)
 def test_a_peer_child_with_subagent_auto_approve_is_still_refused():
     """``delegation.subagent_auto_approve`` installs an approve-everything callback on the child's
     worker; a peer child still never reaches it."""
-    from tools import delegate_tool_config
+    from agent.subagents import config as delegate_tool_config
     with patch.object(delegate_tool_config, "_load_config", return_value={"subagent_auto_approve": True}):
         assert _delegate("peer", goal="inspect one module for the parent") == [("peer", False)]
 
 
 def test_a_background_delegate_child_stays_peer_scoped_after_the_parent_turn_ends(monkeypatch):
-    import tools.async_delegation as ad
-    import tools.delegate_tool as dt
-    from tools.process_registry import process_registry
+    import agent.subagents.background as ad
+    import agent.subagents.spawn as dt
+    from terminal_backends.process_registry import process_registry
 
     ad._reset_for_tests()
     parent = MagicMock(_delegate_depth=0, session_id="sess", _interrupt_requested=False,
@@ -229,7 +229,7 @@ def test_a_background_delegate_child_stays_peer_scoped_after_the_parent_turn_end
     creds = dict.fromkeys(("provider", "base_url", "api_key", "api_mode", "command", "args"), None)
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: fake_child)
     monkeypatch.setattr(dt, "_run_single_child", child_run)
-    monkeypatch.setattr("tools.delegate_tool_routes._resolve_delegation_credentials",
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials",
                         lambda *a, **k: {"model": "m", **creds})
     try:
         out = _as("peer", lambda: json.loads(dt.delegate_task(
@@ -248,16 +248,16 @@ def test_a_background_delegate_child_stays_peer_scoped_after_the_parent_turn_end
 
 @pytest.mark.parametrize("principal,expected", [(None, True), ("peer", False)])
 def test_the_mcp_trust_gate_never_grants_a_peer_the_owner_bypass(principal, expected):
-    from tools import mcp_tool_handlers
-    assert _as(principal, lambda: mcp_tool_handlers._trust_granted("srv", "write")) is expected
+    from tools.mcp import policy
+    assert _as(principal, lambda: policy._trust_granted("srv", "write")) is expected
 
 
 @pytest.mark.parametrize("principal,expected,prompts", [(None, "accept", 1), ("peer", "decline", 0)])
 def test_mcp_elicitation_never_prompts_the_owner_for_a_peer(monkeypatch, _unbound_session_context,
                                                              principal, expected, prompts):
     from gateway.session_context import clear_session_vars, set_session_vars
-    from tools import approval_prompt
-    from tools.approval_context import reset_current_session_key, set_current_session_key
+    from approval import prompt as approval_prompt
+    from approval.context import reset_current_session_key, set_current_session_key
 
     session_key = "api-run-peer-elicitation"
     notified = []
@@ -282,7 +282,7 @@ def test_mcp_elicitation_never_prompts_the_owner_for_a_peer(monkeypatch, _unboun
 def test_mcp_call_provenance_principal_is_peer_on_a_worker_thread():
     """The fork's MCP call provenance reports ``get_turn_principal()``; the value must survive the
     worker-thread hop a tool call takes (``propagate_context_to_thread``)."""
-    from tools.thread_context import propagate_context_to_thread
+    from tools.context import propagate_context_to_thread
     seen = []
     worker = _as("peer", lambda: threading.Thread(
         target=propagate_context_to_thread(lambda: seen.append(approval_context.get_turn_principal()))))

@@ -8,11 +8,14 @@ read-only connection before any ``SCHEMA_SQL``, reconcile, journal-mode change o
 store comes out of the open byte-identical.
 
 Stored ``schema_version`` values carry the lineage. Upstream stamps its own integers (< 1000); this
-line stamps ``FENCE_LINEAGE_BASE + SCHEMA_VERSION`` (1033) so neither upstream nor the fork build it
+line stamps ``FENCE_LINEAGE_BASE + SCHEMA_VERSION`` (1035) so neither upstream nor the fork build it
 replaces (71c235d6, which stamps 1030 and fences at 1030) can read the store as its own. The fork's
 1030 store is never relabelled: :mod:`persistence.sqlite._fork_conversion` converts it into a new
-file and swaps it in only after verification. A writable open of any other lineage this build does
-not own is refused, unchanged.
+file and swaps it in only after verification. The previous build of this line (8ef14737, which stamps
+and fences at 1033 under the same lineage marker) is upgraded in place by this build's gateway: one
+transaction replaces its fences with this build's, upstream's data migrations above its logical schema
+run, and only then is the stamp raised, so that build refuses the store from the first commit on. A
+writable open of any other lineage this build does not own is refused, unchanged.
 
 Every connection this build writes state.db through registers the UDF
 (:func:`register_turn_fence_generation`), and the long-lived writer is serialized per connection
@@ -41,6 +44,11 @@ logger = logging.getLogger("hermes_state")
 FENCE_LINEAGE_BASE = 1000
 STORED_SCHEMA_VERSION = FENCE_LINEAGE_BASE + SCHEMA_VERSION
 TURN_FENCE_GENERATION = STORED_SCHEMA_VERSION
+# The stamps earlier builds of this line wrote, each also the generation of their fences: 8ef14737 (upstream
+# v0.23.5, schema 33) stamps and fences at 1033. Such a store under this line's lineage marker is the previous
+# build's; only this build's gateway upgrades it, in place (see the module docstring).
+PREVIOUS_STORED_SCHEMA_VERSIONS = frozenset({FENCE_LINEAGE_BASE + 33})
+OWN_STORED_SCHEMA_VERSIONS = PREVIOUS_STORED_SCHEMA_VERSIONS | {STORED_SCHEMA_VERSION}
 # The one foreign store this build converts: the production fork's schema 30 on the lineage base.
 FORK_SCHEMA_VERSION = 30
 FORK_STORED_SCHEMA_VERSION = FENCE_LINEAGE_BASE + FORK_SCHEMA_VERSION
@@ -48,11 +56,12 @@ FORK_STORED_SCHEMA_VERSION = FENCE_LINEAGE_BASE + FORK_SCHEMA_VERSION
 # refusal can name them; never converted here.
 FORK_LEGACY_GENERATIONS = frozenset({27, 28, 29})
 
-# This build's lineage marker: a ``state_meta`` row written in the same transaction as this build's stamp
+# This line's lineage marker: a ``state_meta`` row written in the same transaction as this build's stamp
 # on every store it fences (fresh, adopted from upstream, or the target of the fork conversion, which is a
 # fresh store). Another fork line stamps the same 1033 under the same fence text (the e4 line's in-place
-# migration of the 1030 store), so a 1033 stamp without this row is not this build's store: refused
-# before any write.
+# migration of the 1030 store), so a stamp of this line without this row is not this line's store: refused
+# before any write. The value names the line (it began at fence 1033), not a generation: every later build
+# of the line keeps it unchanged, which is how an upgrade recognises the previous build's store.
 LINEAGE_MARKER_KEY = "state_db_lineage"
 LINEAGE_MARKER_VALUE = "hermes-v0.23.5-fence-1033"
 
@@ -65,11 +74,17 @@ CORE_GOVERNED_TABLES = (
 # The fork's authority tables, governed where they exist (a store that went through fork
 # generations 28-29 carries them; the fork's AFTER INSERT ON sessions trigger writes them).
 SESSION_PROCESS_GOVERNED_TABLES = ("session_process_authorities", "session_process_reservations")
-# Upstream schema 31-33 tables. No fork build fenced them, so only this build's generation owns them.
+# Upstream schema 31-33 tables. No fork build fenced them, so only this line's generations (1033 on) own them.
 TARGET_GOVERNED_TABLES = (
     "resumable_subagents", "runtime_epoch", "session_admissions", "worker_executions", "worker_receipts",
 )
-ALL_GOVERNED_TABLES = CORE_GOVERNED_TABLES + SESSION_PROCESS_GOVERNED_TABLES + TARGET_GOVERNED_TABLES
+# Upstream schema 34-35 tables, by the same rule (every table upstream added after the fork's schema 30 is
+# governed): a turn's tool-call attempts, and the session change journal the sessions list-revision triggers
+# write. No earlier build fenced them, so only this build's generation owns them.
+V35_GOVERNED_TABLES = ("sessions_change_journal", "tool_attempts")
+ALL_GOVERNED_TABLES = (
+    CORE_GOVERNED_TABLES + SESSION_PROCESS_GOVERNED_TABLES + TARGET_GOVERNED_TABLES + V35_GOVERNED_TABLES
+)
 
 LINEAGE_FRESH = "fresh"
 LINEAGE_UPSTREAM = "upstream"
@@ -87,6 +102,8 @@ SCHEMA_INCOMPATIBLE_VERDICT_PREFIX = "schema_incompatible: "
 NEEDS_CONVERSION = ("it is the previous Hermes build's store (fork generation 1030); this version's gateway "
                     "converts it when it starts on this profile (stop the older gateway first), or "
                     "persistence.sqlite._fork_conversion.convert_fork_store does it explicitly")
+NEEDS_UPGRADE = ("it is the previous Hermes build's store of this line (generation {stored}); this version's "
+                 "gateway upgrades it in place when it starts on this profile (stop the older gateway first)")
 NOT_ADMITTED = "this build neither converts nor writes that lineage"
 
 _FENCE_ABORT_PHRASE = "state db generation incompatible"
@@ -176,7 +193,8 @@ def fork_governed_tables(tables) -> tuple:
 
 def governed_tables(tables) -> tuple:
     """The tables this build fences on a store holding *tables*."""
-    return fork_governed_tables(tables) + tuple(t for t in TARGET_GOVERNED_TABLES if t in tables)
+    return fork_governed_tables(tables) + tuple(
+        t for t in TARGET_GOVERNED_TABLES + V35_GOVERNED_TABLES if t in tables)
 
 
 # ── Ownership: token-exact match against the declaration, never a substring ──
@@ -230,12 +248,21 @@ def _declared_literal(tokens: tuple, template: tuple, slot: int) -> Optional[int
     return int(tokens[slot][1])
 
 
+def _fence_names(tables) -> frozenset:
+    return frozenset(turn_fence_trigger_name(table, op) for table in tables for op in FENCE_OPERATIONS)
+
+
+_V35_FENCE_NAMES = _fence_names(V35_GOVERNED_TABLES)
+_TARGET_FENCE_NAMES = _fence_names(TARGET_GOVERNED_TABLES)
+
+
 def _known_literal(literal: int, name: str) -> bool:
     if literal == STORED_SCHEMA_VERSION:
         return True
-    target = any(name.startswith(f"turn_fence_{table}_") for table in TARGET_GOVERNED_TABLES)
-    if target:
-        return False  # no other build ever fenced the schema 31-33 tables
+    if name in _V35_FENCE_NAMES:
+        return False  # no other build ever fenced the schema 34-35 tables
+    if name in _TARGET_FENCE_NAMES:
+        return literal in PREVIOUS_STORED_SCHEMA_VERSIONS  # only this line ever fenced the schema 31-33 tables
     return literal in FORK_LEGACY_GENERATIONS or FENCE_LINEAGE_BASE < literal < STORED_SCHEMA_VERSION
 
 
@@ -289,6 +316,7 @@ class StoreLineage:
     fence_literals: frozenset = frozenset()
     fence_names: frozenset = frozenset()
     tables: frozenset = frozenset()
+    marked: bool = False  # this line's lineage marker is on the store
 
     def _fenced_exactly(self, generation: int, governed: tuple) -> bool:
         expected = frozenset(turn_fence_trigger_definitions(governed))
@@ -314,6 +342,23 @@ class StoreLineage:
                 and self._fenced_exactly(FORK_STORED_SCHEMA_VERSION, fork_governed_tables(self.tables)))
 
     @property
+    def upgradable(self) -> bool:
+        """The previous build of this line's store as it stands: the lineage marker, a stamp that build wrote and
+        only its fences at that stamp (some may be missing). That build still writes it, so only an open allowed
+        to take it away (this build's gateway, under the profile's reservation) upgrades it; every reader and
+        probe refuses it unchanged, as it does the fork's 1030 store."""
+        return (self.lineage == LINEAGE_FENCED and self.marked and self.stored in PREVIOUS_STORED_SCHEMA_VERSIONS
+                and self.fence_literals <= {self.stored})
+
+    @property
+    def resumable(self) -> bool:
+        """This build's fences under an earlier stamp of this line: an upgrade or adoption whose data migrations
+        had not finished when its open stopped (the stamp is raised only after them). No other build writes it,
+        so it opens as this build's, and the data migrations run from its gate."""
+        return (self.lineage == LINEAGE_FENCED and self.marked and self.stored < STORED_SCHEMA_VERSION
+                and self.fence_literals == {TURN_FENCE_GENERATION})
+
+    @property
     def adoptable(self) -> bool:
         """A plain upstream store (no fork marker, no fence): fenced in place by this build's open."""
         return self.lineage == LINEAGE_UPSTREAM and not self.fence_literals
@@ -328,12 +373,13 @@ class StoreLineage:
     @property
     def writable_open_admitted(self) -> bool:
         return (self.lineage in (LINEAGE_FRESH, LINEAGE_DAMAGED) or self.settled or self.restorable
-                or self.adoptable or self.plain_stamped_own)
+                or self.resumable or self.adoptable or self.plain_stamped_own)
 
     @property
     def read_admitted(self) -> bool:
         """What a reader of this build serves: everything a writable open admits as it stands. A
-        fork store is still the fork's format until it is converted; a reader never converts."""
+        fork store is still the fork's format until it is converted, and the previous build's store
+        that build's until it is upgraded; a reader does neither."""
         return self.writable_open_admitted
 
 
@@ -365,14 +411,15 @@ def decode_store_lineage(cursor) -> StoreLineage:
             raise IncompatibleSchemaError(
                 cause=SCHEMA_CAUSE_BUILD_TOO_OLD, expected_generation=STORED_SCHEMA_VERSION, actual_generation=stored,
             )
-        if stored == STORED_SCHEMA_VERSION and not has_lineage_marker(cursor, tables):
+        marked = has_lineage_marker(cursor, tables)
+        if stored in OWN_STORED_SCHEMA_VERSIONS and not marked:
             raise IncompatibleSchemaError(
                 cause=SCHEMA_CAUSE_FENCE_GENERATION_MISMATCH, expected_generation=STORED_SCHEMA_VERSION,
                 actual_generation=stored,
                 detail=(f"another fork line's store: stamped {stored} under the same fences but without this build's "
                         f"lineage marker (state_meta {LINEAGE_MARKER_KEY}), as the e4 line writes it"),
             )
-        return StoreLineage(LINEAGE_FENCED, stored, stored - FENCE_LINEAGE_BASE, **shape)
+        return StoreLineage(LINEAGE_FENCED, stored, stored - FENCE_LINEAGE_BASE, marked=marked, **shape)
     if stored > SCHEMA_VERSION:
         raise IncompatibleSchemaError(
             cause=SCHEMA_CAUSE_BUILD_TOO_OLD, expected_generation=SCHEMA_VERSION, actual_generation=stored,
@@ -457,9 +504,19 @@ def probe_store_lineage(path, *, timeout: Optional[float] = None) -> StoreLineag
     return _decode_at(uri, path, timeout)
 
 
+def refusal_of(lineage: StoreLineage) -> IncompatibleSchemaError:
+    """The refusal a probe raises for *lineage* (for an opener that decides again under its lock)."""
+    return _refusal(lineage)
+
+
 def _refusal(lineage: StoreLineage) -> IncompatibleSchemaError:
     actual = max(lineage.fence_literals) if lineage.fence_literals else lineage.stored
-    reason = NEEDS_CONVERSION if lineage.migratable else NOT_ADMITTED
+    if lineage.migratable:
+        reason = NEEDS_CONVERSION
+    elif lineage.upgradable:
+        reason = NEEDS_UPGRADE.format(stored=lineage.stored)
+    else:
+        reason = NOT_ADMITTED
     return IncompatibleSchemaError(
         cause=SCHEMA_CAUSE_FENCE_GENERATION_MISMATCH, expected_generation=STORED_SCHEMA_VERSION,
         actual_generation=actual, detail=f"{lineage.lineage} lineage at schema_version {lineage.stored}; {reason}",
@@ -504,10 +561,11 @@ def refuse_unadmitted_lineage(path, *, convert: bool = False, timeout: Optional[
 
     Admitted: fresh, missing, empty and damaged stores (damage goes to the opener's own probes), plain
     upstream stores (fenced by the writable open that follows), and this build's own store. The fork's
-    1030 store passes only with ``convert`` (a writable open of the session store, which converts it
-    first); every reader and raw writer refuses it."""
+    1030 store and the previous build's store of this line pass only with ``convert`` (a writable open
+    by the profile's runtime owner, which converts or upgrades it first); every reader and raw writer
+    refuses them."""
     lineage = probe_store_lineage(path, timeout=timeout)
-    if lineage.writable_open_admitted or (convert and lineage.migratable):
+    if lineage.writable_open_admitted or (convert and (lineage.migratable or lineage.upgradable)):
         return lineage
     raise _refusal(lineage)
 
@@ -591,6 +649,16 @@ def fences_exact(cursor) -> bool:
     return set(owned) == set(expected) and all(v == TURN_FENCE_GENERATION for v in owned.values())
 
 
+def drop_previous_fences(cursor) -> list:
+    """Drop the previous build's fences (every owned fence at a generation this line wrote before this
+    build's); returns the names. Only for an upgrade, inside the transaction that declares this build's."""
+    owned = owned_turn_fence_literals(cursor)
+    stale = sorted(name for name, literal in owned.items() if literal in PREVIOUS_STORED_SCHEMA_VERSIONS)
+    for name in stale:
+        cursor.execute(f'DROP TRIGGER "{name}"')
+    return stale
+
+
 def create_missing_fences(cursor) -> list:
     """Declare this build's fence on every governed table present that lacks it; returns the names."""
     owned = owned_turn_fence_literals(cursor)
@@ -609,12 +677,17 @@ def create_missing_fences(cursor) -> list:
 def apply_fence_delta(cursor, *, admit: Optional[Callable[[StoreLineage], None]] = None) -> StoreLineage:
     """Put this build's fences on every governed table and stamp ``FENCE_LINEAGE_BASE + gate``, atomically.
 
-    Runs after ``SCHEMA_SQL`` + column reconcile (DDL, never fenced) and before the data migrations.
-    Returns the lineage decoded under the write lock; its ``gate`` (the logical upstream schema)
-    drives the data migrations. A settled store takes no lock and runs no DDL. ``admit`` sees the
-    locked decode before the first fence DDL and may raise to refuse it."""
+    Runs after ``SCHEMA_SQL`` + column reconcile (DDL, never fenced) and before any DML of the open (the
+    heals and the data migrations). Returns the lineage decoded under the write lock; its ``gate`` (the
+    logical upstream schema) drives the data migrations. A settled store, and a resumable one with exact
+    fences, takes no lock and runs no DDL.
+    ``admit`` sees the locked decode before the first fence DDL and may raise to refuse it. The previous
+    build's store has its fences replaced by this build's in the same transaction and keeps its stamp:
+    ``advance_lineage_stamp`` raises it once the data migrations above its gate have run."""
     lineage = decode_store_lineage(cursor)
-    if lineage.settled:
+    # Nothing to write: this build's store, or one whose stamp waits only on the data migrations (with
+    # FTS5 unavailable it waits for good, and every open would otherwise take the write lock here).
+    if lineage.settled or (lineage.resumable and fences_exact(cursor)):
         return lineage
 
     def migrate() -> StoreLineage:
@@ -622,10 +695,15 @@ def apply_fence_delta(cursor, *, admit: Optional[Callable[[StoreLineage], None]]
         if admit is not None:
             admit(current)
         if not (current.lineage == LINEAGE_FRESH or current.adoptable or current.restorable
-                or current.plain_stamped_own):
+                or current.plain_stamped_own or current.resumable or current.upgradable):
             raise _refusal(current)
+        if current.upgradable:
+            replaced = drop_previous_fences(cursor)
+            logger.warning("upgrading state.db from this line's generation %d to %d: replaced %d turn-fence "
+                           "trigger(s); the data migrations above schema %d follow", current.stored,
+                           TURN_FENCE_GENERATION, len(replaced), current.gate)
         restored = create_missing_fences(cursor)
-        if restored and current.lineage == LINEAGE_FENCED:
+        if restored and current.lineage == LINEAGE_FENCED and not current.upgradable:
             logger.warning("restored %d missing turn-fence trigger(s) on state.db (a non-fence build's DDL "
                            "removed them): %s", len(restored), ", ".join(restored))
         if current.stored is None:

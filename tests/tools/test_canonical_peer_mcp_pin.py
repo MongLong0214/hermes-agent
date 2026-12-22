@@ -104,17 +104,17 @@ class _Wire(list):
 
 
 def _wire(monkeypatch):
-    from tools import mcp_tool_discovery, mcp_tool_handlers, mcp_tool_loop
-    from tools.mcp_tool_common import _core
-    from tools.mcp_tool_registration import _forget_mcp_tool_server, _record_tool_trust_metadata, _track_mcp_tool_server
+    from tools.mcp import handlers as mcp_tool_handlers, manager as mcp_tool_discovery, runtime as mcp_tool_loop
+    from tools.mcp.handlers import _forget_mcp_tool_server, _record_tool_trust_metadata, _track_mcp_tool_server
+    from tools.mcp.models import _server_key, get_runtime_store
     from tools.registry import registry
 
     sent = _Wire()
-    # Discovery records every connected server's trust tier; v0.23.5 reads a server with no record as
-    # untrusted (not in config), whose write tools ask for approval and so are never peer tools.
+    # Discovery records every connected server's trust tier; a server with no record reads its configured
+    # tier (untrusted when it is not in config), whose tools ask for approval and so are never peer tools.
     _record_tool_trust_metadata(SERVER, {}, [])
 
-    def call_tool(tool, arguments=None, meta=None, **_):
+    async def call_tool(tool, arguments=None, meta=None, **_):  # v1.0.8 awaits every session.call_tool
         sent.append((ceo(tool), arguments))
         sent.meta.append(meta)
         return SimpleNamespace(content=[SimpleNamespace(type="text", text=f"ok:{ceo(tool)}")], isError=False)
@@ -140,14 +140,14 @@ def _wire(monkeypatch):
         for tool in TOOLS:
             registry.deregister(ceo(tool))
             _forget_mcp_tool_server(ceo(tool))
-        _core._server_trust_levels.pop(SERVER, None)
+        get_runtime_store().trust_levels.pop(_server_key(SERVER), None)
 
 
 @contextmanager
 def peer_turn(*, verify=lambda: None, grant=True):
     """What the verified canonical ingress binds for one peer turn."""
     from agent.canonical_peer_tools import PeerToolGrant, bind_grant, reset_grant
-    from tools.approval_context import reset_turn_principal, set_turn_principal
+    from approval.context import reset_turn_principal, set_turn_principal
 
     principal = set_turn_principal("peer")
     bound = PeerToolGrant(binding=BINDING, agent=AGENT, verify=verify) if grant else None
@@ -193,8 +193,8 @@ def _middleware(monkeypatch, rewrite) -> None:
 
 
 def _dispatch_prepared(name: str, args: dict, call_id: str = "c1") -> str:
-    """One prepared peer call through the real dispatcher (``model_tools.handle_function_call``)."""
-    import model_tools
+    """One prepared peer call through the real dispatcher (``tools.calls.handle_function_call``)."""
+    from tools import calls as model_tools
     from agent.canonical_peer_tools import batch_allowed
 
     emitted = SimpleNamespace(id=call_id, type="function",
@@ -268,7 +268,7 @@ def test_a_meta_a_middleware_adds_after_the_pin_is_stripped_and_replaced_by_host
 def test_a_caller_alias_changed_after_the_claim_never_reaches_the_wire(wire, monkeypatch):
     """The handler claims the pin on its own stripped copy, so a later change to the caller's dict
     changes neither what was checked nor what is sent: the pinned snapshot goes out."""
-    from tools import mcp_tool_handlers
+    from tools.mcp import handlers as mcp_tool_handlers
 
     caller_args = {"runId": RUN}
     acquire = mcp_tool_handlers._acquire_call_server
@@ -286,7 +286,7 @@ def test_a_caller_alias_changed_after_the_claim_never_reaches_the_wire(wire, mon
 
 
 def test_a_fence_broken_between_the_claim_and_the_send_is_refused_and_its_charge_refunded(wire, monkeypatch):
-    from tools import mcp_tool_handlers
+    from tools.mcp import handlers as mcp_tool_handlers
 
     fence = {"held": True}
     refunds: list = []
@@ -317,7 +317,7 @@ def test_a_fence_broken_between_the_claim_and_the_send_is_refused_and_its_charge
 
 
 def _other_handler():
-    from tools.mcp_tool_handlers import _make_tool_handler
+    from tools.mcp.handlers import _make_tool_handler
 
     return _make_tool_handler(SERVER, "run_get", 30)  # the same tool, but not the handler the batch resolved
 
@@ -348,7 +348,7 @@ def test_a_peer_turn_without_a_grant_sends_no_mcp_call(wire):
 
 
 def test_an_mcp_utility_is_never_sent_in_a_peer_turn(wire):
-    from tools.mcp_tool_handlers import _make_read_resource_handler
+    from tools.mcp.handlers import _make_read_resource_handler
 
     read = _make_read_resource_handler(SERVER, 30)
     with peer_turn():
@@ -362,7 +362,7 @@ def test_an_mcp_utility_is_never_sent_in_a_peer_turn(wire):
 
 
 def test_owner_turn_mcp_calls_are_sent_as_given_every_time_with_host_provenance_for_meta(wire, monkeypatch):
-    import model_tools
+    from tools import calls as model_tools
 
     args = {"runId": "anything", "_meta": {"progressToken": 7}}
     assert ran(direct(ceo("escalation_resolve"), args), ceo("escalation_resolve"))

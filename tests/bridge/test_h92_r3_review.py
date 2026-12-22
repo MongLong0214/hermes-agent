@@ -74,7 +74,8 @@ def _agent_row(text, kwargs, overridden):
     from agent.session_persistence import SessionPersistenceMixin
     from agent.turn_context import _stage_turn_user_message
 
-    row, _ = _stage_turn_user_message(SimpleNamespace(_pending_cli_user_message=None), text,
+    # v1.0.8 stages the row's message_uid against the agent's session (``_issued_turn_user_uid``).
+    row, _ = _stage_turn_user_message(SimpleNamespace(_pending_cli_user_message=None, session_id="agent-session"), text,
                                       kwargs["persist_user_message"], None, None,
                                       kwargs["persist_user_display_kind"], kwargs["persist_user_display_metadata"])
     if overridden:

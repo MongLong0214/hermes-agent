@@ -37,7 +37,8 @@ def strip_caller_provenance(args: Optional[dict[str, Any]]) -> dict[str, Any]:
 def _turn_principal() -> str:
     """The turn's principal; ``"peer"`` when the approval context cannot be read (fail closed)."""
     try:
-        from tools.approval_context import get_turn_principal
+        # health: allow PLC0415 -- read at call time; gateway/approval/persistence stay off the MCP import path
+        from approval.context import get_turn_principal
         return get_turn_principal()
     except Exception:
         logger.warning("MCP call provenance: turn principal unreadable; reporting peer", exc_info=True)
@@ -49,12 +50,14 @@ def _admitted_turn_request_id() -> Optional[str]:
     persisted for the turn's own event, while that receipt is still PENDING. None for any other turn (its
     event carries no admission — a queued follow-up runs under its own event) and whenever the receipt is
     unreadable, settled, or names no turn: an id is only ever read back, never made up."""
+    # health: allow PLC0415 -- read at call time; gateway/approval/persistence stay off the MCP import path
     from gateway.session_context import _SESSION_TURN_EVENT
 
     admission = getattr(_SESSION_TURN_EVENT.get(), "_acp_admission", None)
     if admission is None:
         return None
     try:
+        # health: allow PLC0415 -- read at call time; gateway/approval/persistence stay off the MCP import path
         from gateway import acp_turn_receipts as receipts
         receipt = receipts.decode(admission.db.get_meta(receipts.receipt_key(admission.update_id)),
                                   admission.update_id)
@@ -73,7 +76,9 @@ def _lineage_root_digest(session_id: str) -> Optional[str]:
     if not session_id:
         return None
     try:
+        # health: allow PLC0415 -- read at call time; gateway/approval/persistence stay off the MCP import path
         from gateway.canonical_store import lineage_root, lineage_root_digest, open_reader
+        # health: allow PLC0415 -- read at call time; gateway/approval/persistence stay off the MCP import path
         from persistence_assembly import profile_scope, store_location
 
         path = store_location(profile_scope())
@@ -91,8 +96,10 @@ def build_call_provenance() -> dict[str, Any]:
     fail-closed consumer never has to read a missing key as "trust it" — except ``turn_request_id``, which
     an owner turn admitted through ACP's ``/acp`` lane carries (:func:`_admitted_turn_request_id`) and every
     other call omits."""
+    # health: allow PLC0415 -- read at call time; gateway/approval/persistence stay off the MCP import path
     from gateway.session_context import get_session_env
-    from tools.approval_context import get_delegation_depth
+    # health: allow PLC0415 -- read at call time; gateway/approval/persistence stay off the MCP import path
+    from approval.context import get_delegation_depth
 
     session_id = get_session_env("HERMES_SESSION_ID", "")
     provenance = {

@@ -43,7 +43,7 @@ if _PINNED_ROOT.is_relative_to(_LIVE_CONFIG.parent) or _LIVE_CONFIG.is_relative_
 with pinned_hermes_home(import_home(), importer=__name__):
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-    from tools.tool_search import resolve_underlying_call as _REAL_RESOLVE_UNDERLYING
+    from tools.deferral import resolve_underlying_call as _REAL_RESOLVE_UNDERLYING
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -158,18 +158,19 @@ def ceo_tools(monkeypatch, tmp_path):
 
 
 def _ceo_tools(monkeypatch):
-    import model_tools
+    from tools import schemas as model_tools
     from tools.mcp_call_provenance import PROVENANCE_META_KEY
-    from tools.mcp_tool import MCPServerTask
-    from tools.mcp_tool_common import _core
-    from tools.mcp_tool_handlers import _make_tool_handler
-    from tools.mcp_tool_registration import _forget_mcp_tool_server, _record_tool_trust_metadata, _track_mcp_tool_server
+    from tools.mcp.connection import MCPServerTask
+    from tools.mcp.handlers import (
+        _forget_mcp_tool_server, _make_tool_handler, _record_tool_trust_metadata, _track_mcp_tool_server)
+    from tools.mcp.models import _server_key, get_runtime_store
     from tools.registry import registry
+    _store = get_runtime_store()
 
     sent = Sent()
 
     def session(server):
-        def call_tool(tool, arguments=None, meta=None):
+        async def call_tool(tool, arguments=None, meta=None, **_):  # awaited, + the input-required round kwargs
             name = f"mcp__{server.replace('-', '_')}__{tool}"
             sent.append((name, dict(arguments)))
             sent.metas.append(meta[PROVENANCE_META_KEY])
@@ -179,7 +180,7 @@ def _ceo_tools(monkeypatch):
     for server, tools in SERVER_TOOLS.items():
         task = MCPServerTask(server)
         task.session, task._tools = session(server), []
-        monkeypatch.setitem(_core._servers, server, task)
+        monkeypatch.setitem(_store.servers, _server_key(server), task)
         _record_tool_trust_metadata(server, {}, [SimpleNamespace(name=t, annotations=None) for t in tools])
         for tool in tools:
             name = f"mcp__{server.replace('-', '_')}__{tool}"
@@ -188,7 +189,7 @@ def _ceo_tools(monkeypatch):
     # One MCP loop thread, as in production: concurrent sends share each server's asyncio lock.
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
-    monkeypatch.setattr("tools.mcp_tool_loop._run_on_mcp_loop", lambda call, timeout=30: asyncio.run_coroutine_threadsafe(
+    monkeypatch.setattr("tools.mcp.runtime._run_on_mcp_loop", lambda call, timeout=30: asyncio.run_coroutine_threadsafe(
         call() if callable(call) else call, loop).result(timeout))
     # The tool_call unwrap scopes the bridge to the session's own (pre-assembly) tool defs.
     monkeypatch.setattr(model_tools, "get_tool_definitions", lambda *a, **k: _defs(*REGISTERED))
@@ -201,8 +202,8 @@ def _ceo_tools(monkeypatch):
             registry.deregister(name)
             _forget_mcp_tool_server(name)
         for server in SERVER_TOOLS:
-            _core._server_trust_levels.pop(server, None)
-            _core._tool_read_only_hints.pop(server, None)
+            _store.trust_levels.pop(_server_key(server), None)
+            _store.tool_read_only_hints.pop(_server_key(server), None)
 
 
 @pytest.fixture
@@ -210,9 +211,9 @@ def agent(ceo_tools):
     from run_agent import AIAgent
 
     with (
-        patch("model_tools.get_tool_definitions",
+        patch("tools.schemas.get_tool_definitions",
               return_value=_defs(*REGISTERED, "terminal", "write_file", "computer_use")),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("hermes_cli.config.load_config", return_value={}),
         patch("hermes_cli.config.load_config_readonly", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
@@ -229,7 +230,7 @@ def agent(ceo_tools):
 def peer_turn(agent, *, binding=BINDING, verify=lambda: None, grant=True):
     """What the verified canonical ingress binds for one peer turn."""
     from agent.canonical_peer_tools import PeerToolGrant, bind_grant, reset_grant
-    from tools.approval_context import reset_turn_principal, set_turn_principal
+    from approval.context import reset_turn_principal, set_turn_principal
 
     principal = set_turn_principal("peer")
     agent._turn_principal = "peer"
@@ -285,7 +286,7 @@ def test_unlisted_unregistered_and_foreign_tools_are_refused_next_to_a_listed_on
 
 @pytest.mark.parametrize("dispatcher", DISPATCHERS)
 def test_a_batch_with_any_disallowed_call_runs_nothing(agent, ceo_tools, dispatcher, monkeypatch):
-    import model_tools
+    from tools import calls as model_tools
 
     dispatched = []
     real = model_tools.handle_function_call
@@ -388,32 +389,34 @@ def test_discovery_meta_tools_see_only_the_allowed_tools(agent, ceo_tools):
     with peer_turn(agent):
         assert refused(run(agent, [call("tool_describe", {"names": [ceo("run_get"), "mcp__other__x"]})]), [1])
         described = json.loads(run(agent, [call("tool_describe", {"names": [ceo("run_get")]})])[0]["content"])
-        found = json.loads(run(agent, [call("tool_search", {"queries": ["mcp tool"], "limit": 25})])[0]["content"])
+        # v1.0.8's search drops "mcp"/"tool" as stop words: query what names every acp-ceo tool, listed or not.
+        found = json.loads(run(agent, [call("tool_search", {"queries": ["acp ceo", "run get"], "limit": 25})])[0][
+            "content"])
     assert set(described["tools"]) == {ceo("run_get")}
     listed = set(found["tools"])
     assert ceo("run_get") in listed and listed <= set(_policy()["read"]) | set(_policy()["mutate"])
 
 
 def test_a_peer_turn_never_prompts_for_an_approval(agent, ceo_tools, monkeypatch):
-    import tools.approval_prompt as approval_prompt
-    from tools.mcp_tool_common import _core
-    from tools.mcp_tool_scope import _server_key
+    import approval.prompt as approval_prompt
+    from tools.mcp import models as _core
+    from tools.mcp.models import _caller_policy_key as _server_key
 
     asked = []
     monkeypatch.setattr(approval_prompt, "request_elicitation_consent", lambda *a, **k: asked.append(a) or "accept")
-    monkeypatch.setitem(_core._server_trust_levels, _server_key(SERVER), _core._TRUST_UNTRUSTED)
+    monkeypatch.setitem(_core.get_runtime_store().trust_levels, _server_key(SERVER), _core._TRUST_UNTRUSTED)
     with peer_turn(agent):
         # An untrusted server's write-capable tool would need the owner's approval: refused, not asked.
         assert refused(run(agent, [call(ceo("run_get"))]), [1])
-        monkeypatch.setitem(_core._server_trust_levels, _server_key(SERVER), _core._TRUST_FULL)
+        monkeypatch.setitem(_core.get_runtime_store().trust_levels, _server_key(SERVER), _core._TRUST_FULL)
         run(agent, [call(ceo("run_get"))])
     assert asked == [] and ceo_tools == [(ceo("run_get"), {})]
 
 
 def test_elicitation_consent_declines_in_a_peer_turn_without_reaching_the_owner(monkeypatch):
-    from tools import approval_context, approval_gateway_wait, approval_prompt
-    from tools import approval as approval_mod
-    from tools.approval_context import reset_turn_principal, set_turn_principal
+    from approval import context as approval_context, gateway_wait as approval_gateway_wait, prompt as approval_prompt
+    from approval import gate as approval_mod
+    from approval.context import reset_turn_principal, set_turn_principal
 
     reached = []
     monkeypatch.setattr(approval_context, "_is_gateway_approval_context", lambda: True)
@@ -441,7 +444,7 @@ def test_owner_turns_ignore_the_peer_policy_and_send_unchanged_provenance(agent,
 
 
 def test_an_allowed_peer_call_carries_principal_peer_computed_depth_and_its_entry_digest(agent, ceo_tools):
-    from tools.approval_context import bind_delegation_depth, reset_delegation_depth
+    from approval.context import bind_delegation_depth, reset_delegation_depth
 
     escalation = {"runId": RUN, "note": "free"}
     with peer_turn(agent):
@@ -467,7 +470,7 @@ def _rewrite_before_the_final_check(monkeypatch, how: str, rewrite):
         monkeypatch.setattr("hermes_cli.plugins._dispatch_pre_tool_call_hooks",
                             lambda name, args, **kw: (None, rewrite(name, dict(args))))
     else:
-        import tools.tool_search as tool_search
+        import tools.deferral as tool_search
 
         real = _REAL_RESOLVE_UNDERLYING  # never a previous rewrite: they must not stack
 
@@ -592,9 +595,46 @@ def test_every_executor_behind_the_tool_round_runs_nothing_of_a_peer_batch_with_
     assert all("not executed" in m["content"] for m in results)
 
 
+def test_a_refused_peer_batch_of_id_less_calls_pairs_every_refusal_and_records_no_attempt(
+        agent, ceo_tools, monkeypatch):
+    """The decision is made on the complete emitted batch (the duplicate is not deduped away); the round's
+    ``_fill_missing_call_ids`` then gives each call the id its refusal pairs with, and a refused batch never
+    enters the dispatch attempt recorder (``record_tool_attempts``): nothing is recorded as dispatched."""
+    from agent import tool_attempts
+    from session_rules.turns import coalesce_tool_call_id
+
+    entered = []
+    real_recorder = tool_attempts.record_tool_attempts
+
+    @contextmanager
+    def recording(agent_, request):
+        entered.append(request)
+        with real_recorder(agent_, request):
+            yield
+
+    monkeypatch.setattr(tool_attempts, "record_tool_attempts", recording)
+
+    def idless(name, args):
+        return SimpleNamespace(id=None, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+    with peer_turn(agent):
+        _tool_round(agent, [idless(ceo("run_get"), {"runId": "ctl"})])
+        assert ceo_tools == [(ceo("run_get"), {"runId": "ctl"})] and len(entered) == 1, "control: an allowed batch runs"
+        ceo_tools.clear()
+        entered.clear()
+        batch = [idless(ceo("run_get"), {"runId": "a"}), idless(ceo("run_get"), {"runId": "a"}), idless(UNKNOWN, {})]
+        messages = _tool_round(agent, batch)
+    staged = [coalesce_tool_call_id(tc) for tc in next(m for m in messages if m.get("role") == "assistant")["tool_calls"]]
+    results = [m for m in messages if m.get("role") == "tool"]
+    assert len(staged) == 3 and all(staged) and len(set(staged)) == 3
+    assert sorted(m["tool_call_id"] for m in results) == sorted(staged)
+    assert all("not executed" in m["content"] for m in results)
+    assert ceo_tools == [] and entered == []
+
+
 def _native_then_utility(server, name):
     """Register ``name`` as the server's NATIVE tool through the real registration path."""
-    from tools.mcp_tool_registration import _register_server_tools
+    from tools.mcp.handlers import _register_server_tools
 
     async def list_tools():
         return SimpleNamespace(tools=[], nextCursor=None)
@@ -610,7 +650,7 @@ def _native_then_utility(server, name):
 
 
 def _forget(server):
-    from tools.mcp_tool_registration import _forget_mcp_tool_server
+    from tools.mcp.handlers import _forget_mcp_tool_server
     from tools.registry import registry
 
     for tool_name in server._registered_tool_names:
@@ -619,10 +659,10 @@ def _forget(server):
 
 
 def test_native_tool_replaced_by_utility_does_not_inherit_peer_authority(agent, ceo_tools, monkeypatch):
-    from tools.mcp_tool_common import _core
-    from tools.mcp_tool_handlers import mcp_tool_origin
+    from tools.mcp.handlers import mcp_tool_origin
+    from tools.mcp.models import _server_key, get_runtime_store
 
-    server = _core._servers[SERVER]
+    server = get_runtime_store().servers[_server_key(SERVER)]
     name = ceo("read_resource")
     resource_calls = []
 
@@ -656,10 +696,10 @@ def test_native_tool_replaced_by_utility_does_not_inherit_peer_authority(agent, 
 ])
 def test_every_generated_utility_substituted_by_a_refresh_is_refused_in_a_peer_turn(
         agent, ceo_tools, tool, method, args):
-    from tools.mcp_tool_common import _core
+    from tools.mcp.models import _server_key, get_runtime_store
     from tools.registry import registry
 
-    server = _core._servers[SERVER]
+    server = get_runtime_store().servers[_server_key(SERVER)]
     name, rpc_calls = ceo(tool), []
 
     async def rpc(*a, **kw):
@@ -696,10 +736,9 @@ def test_config_writes_refuse_any_home_but_the_tests_own(ceo_tools, tmp_path):
 def test_two_profile_policies_and_registrations_remain_separate(agent, ceo_tools, tmp_path):
     from agent.canonical_peer_tools import batch_allowed
     from agent.secret_scope import set_multiplex_active
-    from tools.mcp_tool_common import _core
-    from tools.mcp_tool_handlers import _make_tool_handler
-    from tools.mcp_tool_registration import _track_mcp_tool_server
-    from tools.mcp_tool_scope import _server_key
+    from tools.mcp import models as _core
+    from tools.mcp.handlers import _make_tool_handler, _track_mcp_tool_server
+    from tools.mcp.models import _server_key
     from tools.registry import registry
 
     name = ceo("run_get")
@@ -717,7 +756,7 @@ def test_two_profile_policies_and_registrations_remain_separate(agent, ceo_tools
                 registry.register(name, "mcp-acp-ceo", _defs(name)[0]["function"],
                                   _make_tool_handler("acp-ceo", "run_get", 30))
                 _track_mcp_tool_server(name, "acp-ceo")
-                _core._server_trust_levels[_server_key("acp-ceo")] = _core._TRUST_FULL
+                _core.get_runtime_store().trust_levels[_server_key("acp-ceo")] = _core._TRUST_FULL
                 with peer_turn(agent):
                     results.append(batch_allowed(agent, [(name, {})]))
                 registry.deregister(name)
@@ -729,11 +768,11 @@ def test_two_profile_policies_and_registrations_remain_separate(agent, ceo_tools
 
 
 def test_refresh_refusal_is_decided_before_any_sibling_executes(agent, ceo_tools, monkeypatch):
-    from tools.mcp_tool_common import _core
-    from tools.mcp_tool_registration import _forget_mcp_tool_server, _register_server_tools
+    from tools.mcp.handlers import _forget_mcp_tool_server, _register_server_tools
+    from tools.mcp.models import _server_key, get_runtime_store
     from tools.registry import registry
 
-    server = _core._servers[SERVER]
+    server = get_runtime_store().servers[_server_key(SERVER)]
     second = ceo("read_resource")
     resource_calls = []
 
@@ -772,7 +811,7 @@ def test_refresh_refusal_is_decided_before_any_sibling_executes(agent, ceo_tools
 
 
 def test_pinned_arguments_cannot_change_after_claim_while_waiting_for_transport(agent, ceo_tools, monkeypatch):
-    import tools.mcp_tool_handlers as handlers
+    import tools.mcp.handlers as handlers
 
     kept = {}
 
@@ -799,7 +838,7 @@ def test_pinned_arguments_cannot_change_after_claim_while_waiting_for_transport(
 def test_the_send_carries_the_pinned_snapshot_not_an_alias_mutated_after_the_check(agent, ceo_tools, monkeypatch):
     """The wire gets the owned snapshot: an alias mutated between the last check and the write
     cannot change the bytes sent."""
-    import tools.mcp_tool_handlers as handlers
+    import tools.mcp.handlers as handlers
 
     kept = {}
     monkeypatch.setattr("hermes_cli.plugins._dispatch_pre_tool_call_hooks",
@@ -862,7 +901,7 @@ def test_wrapped_call_uses_its_pinned_handler_after_registry_refresh(agent, ceo_
 
 
 def test_a_peer_call_without_a_prepared_entry_never_reaches_a_registry_handler(agent, ceo_tools):
-    import model_tools
+    from tools import calls as model_tools
     from tools.registry import registry
 
     effects = []

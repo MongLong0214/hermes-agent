@@ -15,6 +15,7 @@ The light cases drive the real shim's ``handle()`` with ``submit`` stubbed; the 
 the real canonical handler, coordinator and SQLite of an in-process gateway (``test_shim_text_cap_notice``).
 """
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -285,6 +286,56 @@ def test_a_message_from_neither_the_peer_nor_the_owner_is_not_silenced(shim):
     drive(shim, report("@ceo hello", author=STRANGER))
     assert all(_offer_lines(text) == [] for text in shim.submitted)
     assert all(post["stdin"].endswith(SILENT) for post in shim.posts())
+    assert (shim.journal() or {}).get("state") != "silent"
+
+
+def acp_envelope(payload=None, *, kind="CEO_NOTIFICATION", digest=None, role="CEO"):
+    """A message as the ACP daemon posts it (ACP src/buzz/buzz-adapter.ts ``render``), signed with the owner's key."""
+    payload = payload or {"notification": "CRITICAL_SYSTEM_FAILURE", "runId": None, "quietSeconds": 90,
+                          "code": "BUZZ_MENTION_SUBSCRIBER_STALE", "whyItMatters": "doctor's finding — 상태를 본다"}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    digest = digest or hashlib.sha256(canonical.encode()).hexdigest()
+    return (f'@ceo <acp-envelope roleKey="{role}" bindingGeneration="37" targetSessionId="ses_b48d9012e2bf4bbb" runId="" '
+            f'messageId="msg_0f58eba30f4c46d19ee24e16" payloadDigest="sha256:{digest}" '
+            f'expiresAt="2026-12-22T02:20:36.456Z">\n{kind}\n{json.dumps(payload, indent=2, ensure_ascii=False)}\n</acp-envelope>')
+
+
+def test_a_silent_answer_to_an_acp_notification_is_recorded_and_not_posted(shim):
+    shim.answer = SILENT
+    drive(shim, report(acp_envelope(), author=OWNER_KEY))
+    [sent] = shim.submitted
+    assert _offer_lines(sent) == []  # honoured, not offered
+    assert shim.posts() == []
+    assert shim.journal()["state"] == "silent" and shim.journal()["principal"] == "acp_notification"
+    assert shim.recovery_delivery_state(EVENT) == "answered"
+
+
+def test_an_ordinary_answer_to_an_acp_notification_is_still_posted(shim):
+    shim.answer = "구독이 끊긴 원인을 확인하겠습니다."
+    drive(shim, report(acp_envelope(), author=OWNER_KEY))
+    [post] = shim.posts()
+    assert post["stdin"].endswith(shim.answer)
+
+
+@pytest.mark.parametrize("content", [
+    acp_envelope(digest="0" * 64),  # the payload is not the one the digest names
+    acp_envelope(kind="CEO_DECISION_REQUEST"),  # another kind may be waiting for a ruling
+    acp_envelope(role="PRIMARY_CTO:x"),
+    acp_envelope() + "\n이거 왜 그래?",  # the owner quoting a notification
+    "이거 봐\n" + acp_envelope(),
+    acp_envelope().replace("</acp-envelope>", ""),
+], ids=["wrong-digest", "other-kind", "other-role", "owner-text-after", "owner-text-before", "cut-short"])
+def test_only_a_whole_verified_notification_from_the_daemon_key_is_silenced(shim, content):
+    shim.answer = SILENT
+    drive(shim, report(content, author=OWNER_KEY))
+    [post] = shim.posts()
+    assert post["stdin"].endswith(SILENT)
+    assert shim.journal()["state"] == "sent"
+
+
+def test_a_notification_envelope_from_another_key_is_not_silenced_as_the_daemons(shim):
+    shim.answer = SILENT
+    drive(shim, report(acp_envelope(), author=STRANGER))
     assert (shim.journal() or {}).get("state") != "silent"
 
 

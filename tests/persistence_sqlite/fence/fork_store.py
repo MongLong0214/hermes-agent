@@ -8,6 +8,11 @@ verbatim (the fork's trigger-derived authority rows included), then declares the
 1030 and the fork's authority triggers) and rebuilds the search index, so the store carries exactly
 the rows and objects the fork left.
 
+The previous build of this line (generation 1033) is replayed the same way from
+``fixtures/own_gen1033_*.json`` (a store that build created fresh) and ``fixtures/own_gen1033_converted_*.json``
+(the fork's 1030 fixture store converted by that build's gateway, a production store's lineage), which
+``scripts/state_fence/gen_own1033_fixture.py`` generates from that build (8ef14737) itself.
+
 The fence trigger text is written out here rather than imported, so these fixtures are an
 independent oracle for the production builder.
 """
@@ -22,32 +27,39 @@ from pathlib import Path
 FIXTURES = Path(__file__).parent / "fixtures"
 FORK_OBJECTS_JSON = FIXTURES / "fork_gen1030_objects.json"
 FORK_ROWS_JSON = FIXTURES / "fork_gen1030_rows.json"
+OWN1033_OBJECTS_JSON = FIXTURES / "own_gen1033_objects.json"
+OWN1033_ROWS_JSON = FIXTURES / "own_gen1033_rows.json"
+CONVERTED1033_OBJECTS_JSON = FIXTURES / "own_gen1033_converted_objects.json"
+CONVERTED1033_ROWS_JSON = FIXTURES / "own_gen1033_converted_rows.json"
 
 FENCE_LINEAGE_BASE = 1000
-UPSTREAM_SCHEMA = 33
+UPSTREAM_SCHEMA = 35
 CURRENT_STAMP = FENCE_LINEAGE_BASE + UPSTREAM_SCHEMA
 FORK_STAMP = 1030
+PREVIOUS_STAMP = 1033  # the previous build of this line (8ef14737)
 CORE_GOVERNED = (
     "async_delegations", "compression_locks", "gateway_routing", "messages",
     "session_model_usage", "session_turn_leases", "sessions", "system_prompts",
 )
 AUTHORITY_GOVERNED = ("session_process_authorities", "session_process_reservations")
 TARGET_GOVERNED = ("resumable_subagents", "runtime_epoch", "session_admissions", "worker_executions", "worker_receipts")
+V35_GOVERNED = ("sessions_change_journal", "tool_attempts")
 OPERATIONS = ("INSERT", "UPDATE", "DELETE")
 
 KINDS = (
-    "fork1030", "fresh", "upstream30", "upstream33", "stored1034", "upstream34", "fenced1031",
-    "two_row", "text_scalar", "unowned_fence", "e4_1033",
+    "fork1030", "own1033", "converted1033", "fresh", "upstream30", "upstream33", "upstream34", "stored_above", "upstream_above",
+    "fenced1031", "two_row", "text_scalar", "unowned_fence", "e4_1033", "unmarked_current",
 )
 # Kinds this build refuses at every opener, with the IncompatibleSchemaError cause.
 REFUSED_KINDS = {
-    "stored1034": "BUILD_TOO_OLD",
-    "upstream34": "BUILD_TOO_OLD",
+    "stored_above": "BUILD_TOO_OLD",
+    "upstream_above": "BUILD_TOO_OLD",
     "fenced1031": "FENCE_GENERATION_MISMATCH",
     "two_row": "SCHEMA_VERSION_UNREADABLE",
     "text_scalar": "SCHEMA_VERSION_UNREADABLE",
     "unowned_fence": "FENCE_GENERATION_MISMATCH",
     "e4_1033": "FENCE_GENERATION_MISMATCH",
+    "unmarked_current": "FENCE_GENERATION_MISMATCH",
 }
 
 
@@ -100,7 +112,7 @@ def tables_present(db) -> set:
 def expected_fences(db, literal: int, tables=None) -> dict:
     present = tables_present(db)
     governed = tables if tables is not None else [
-        t for t in CORE_GOVERNED + AUTHORITY_GOVERNED + TARGET_GOVERNED if t in present]
+        t for t in CORE_GOVERNED + AUTHORITY_GOVERNED + TARGET_GOVERNED + V35_GOVERNED if t in present]
     return {f"turn_fence_{table}_{op.lower()}": fence_sql(table, op, literal) for table in governed for op in OPERATIONS}
 
 
@@ -111,7 +123,8 @@ def _tables(conn) -> set:
 def refence(conn: sqlite3.Connection, literal: int, *, tables=None) -> None:
     """Replace every turn_fence_* trigger with the builder text at *literal* on *tables* (default: governed present)."""
     present = _tables(conn)
-    governed = tables or [t for t in CORE_GOVERNED + AUTHORITY_GOVERNED + TARGET_GOVERNED if t in present]
+    governed = tables or [t for t in CORE_GOVERNED + AUTHORITY_GOVERNED + TARGET_GOVERNED + V35_GOVERNED
+                          if t in present]
     conn.execute("BEGIN IMMEDIATE")
     for (name,) in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'turn_fence_%'").fetchall():
@@ -127,9 +140,21 @@ def _value(v):
 
 
 def _build_fork1030(path: Path) -> None:
-    objects = json.loads(FORK_OBJECTS_JSON.read_text(encoding="utf-8"))["objects"]
-    rows = json.loads(FORK_ROWS_JSON.read_text(encoding="utf-8"))
-    conn = connect_as(path, FORK_STAMP)
+    _replay(path, FORK_OBJECTS_JSON, FORK_ROWS_JSON, FORK_STAMP)
+
+
+def _build_own1033(path: Path) -> None:
+    _replay(path, OWN1033_OBJECTS_JSON, OWN1033_ROWS_JSON, PREVIOUS_STAMP)
+
+
+def _build_converted1033(path: Path) -> None:
+    _replay(path, CONVERTED1033_OBJECTS_JSON, CONVERTED1033_ROWS_JSON, PREVIOUS_STAMP)
+
+
+def _replay(path: Path, objects_json: Path, rows_json: Path, generation: int) -> None:
+    objects = json.loads(objects_json.read_text(encoding="utf-8"))["objects"]
+    rows = json.loads(rows_json.read_text(encoding="utf-8"))
+    conn = connect_as(path, generation)
     try:
         assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
         conn.execute("BEGIN IMMEDIATE")
@@ -210,16 +235,23 @@ def _unowned_fence(path: Path) -> None:
 # What each kind does to a store this build wrote (``fork1030`` and ``fresh`` are built apart).
 _RESHAPE = {
     "upstream30": lambda path: _strip_fences(path, 30),
-    "upstream33": lambda path: _strip_fences(path, UPSTREAM_SCHEMA),
-    "upstream34": lambda path: _strip_fences(path, UPSTREAM_SCHEMA + 1),
-    "stored1034": _refenced(CURRENT_STAMP + 1),
+    "upstream33": lambda path: _strip_fences(path, 33),
+    "upstream34": lambda path: _strip_fences(path, 34),
+    "upstream_above": lambda path: _strip_fences(path, UPSTREAM_SCHEMA + 1),
+    "stored_above": _refenced(CURRENT_STAMP + 1),
     "fenced1031": _refenced(1031),
     "two_row": lambda path: _raw(path, f"INSERT INTO schema_version (version) VALUES ({CURRENT_STAMP})"),
-    # Non-numeric: INTEGER affinity would silently coerce '1033' back to an integer.
-    "text_scalar": lambda path: _raw(path, "UPDATE schema_version SET version = 'v1033'"),
+    # Non-numeric: INTEGER affinity would silently coerce '1035' back to an integer.
+    "text_scalar": lambda path: _raw(path, f"UPDATE schema_version SET version = 'v{CURRENT_STAMP}'"),
     "unowned_fence": _unowned_fence,
-    # The e4 line's store: the same 1033 stamp and fence text, without this build's lineage marker.
-    "e4_1033": lambda path: _raw(path, "DELETE FROM state_meta WHERE key = 'state_db_lineage'"),
+    # This build's stamp and fences without this line's lineage marker (another fork line at the same stamp).
+    "unmarked_current": lambda path: _raw(path, "DELETE FROM state_meta WHERE key = 'state_db_lineage'"),
+}
+# Kinds reshaped from the previous build's 1033 store.
+_RESHAPE_OWN1033 = {
+    # The e4 line's store: the same 1033 stamp and fence text, without this line's lineage marker.
+    "e4_1033": lambda path: _raw(path, "DELETE FROM state_meta WHERE key = 'state_db_lineage'",
+                                 generation=PREVIOUS_STAMP),
 }
 
 
@@ -233,6 +265,11 @@ def build_store(path: Path, kind: str) -> Path:
         return path
     if kind == "fork1030":
         _build_fork1030(path)
+    elif kind == "converted1033":
+        _build_converted1033(path)
+    elif kind == "own1033" or kind in _RESHAPE_OWN1033:
+        _build_own1033(path)
+        _RESHAPE_OWN1033.get(kind, lambda _path: None)(path)
     else:
         _build_this_build_store(path)
         _RESHAPE[kind](path)

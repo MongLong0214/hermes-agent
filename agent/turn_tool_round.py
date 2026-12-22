@@ -8,15 +8,15 @@ lazily.
 from __future__ import annotations
 
 from contextlib import suppress
+import json
 from dataclasses import dataclass
 import logging
 from typing import Any, Dict, Optional, Tuple
 
 from agent.message_metadata import append_message
-from agent.message_sanitization import normalize_provider_tool_call_ids
 from session_rules.turns import coalesce_tool_call_id
 from agent.turn_preflight import compress_after_tool_results
-from agent.turn_tool_validation import validate_tool_calls
+from agent.turn_tool_validation import repair_turn_tool_ids, validate_tool_calls
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -61,12 +61,20 @@ def _peer_refused_or_normalized(agent, assistant_message, emitted_names: list) -
     assistant_message.tool_calls = expand_local_tool_batches(assistant_message.tool_calls, provider_data=provider_data)
 
     # Post-call guardrails. A dropped call gets no result, so it must leave the native
-    # replay sidecars too (before id normalization, while their ids still match).
+    # replay sidecars too (before the final id repair, while their ids still match).
     emitted = assistant_message.tool_calls
     assistant_message.tool_calls = agent._deduplicate_tool_calls(agent._cap_delegate_task_calls(emitted))
     if provider_data and len(assistant_message.tool_calls) < len(emitted):
         prune_native_tool_blocks(provider_data, emitted, assistant_message.tool_calls)
     return False
+
+
+def _fill_missing_call_ids(agent: Any, tool_calls: Any) -> None:
+    """Give an id-less call its fallback id on the executable call itself, before the uniqueness pass:
+    staging and dispatch must share one pairing key, or the dispatch recorder skips the call."""
+    for index, tc in enumerate(tool_calls):
+        if not coalesce_tool_call_id(tc):
+            tc.id = agent._deterministic_call_id(tc.function.name, tc.function.arguments, index)
 
 
 def run_tool_round(
@@ -111,15 +119,20 @@ def run_tool_round(
     if _tvv.action == "continue":
         return _verdict("continue")
 
+    # A canonical peer turn's batch is decided here, on the COMPLETE emitted batch, before the
+    # normalization below may expand, dedupe, cap or drop any call.
     peer_refused = _peer_refused_or_normalized(agent, assistant_message, emitted_names)
     # Filtering can turn a mixed batch into an all-provider one; re-check the final batch
     # before it is staged (idempotent for already-normalized ids).
-    normalize_provider_tool_call_ids(assistant_message.tool_calls)
+    _fill_missing_call_ids(agent, assistant_message.tool_calls)
+    repair_turn_tool_ids(agent, assistant_message, messages)
 
     # Mixed batch: the assistant message keeps EVERY emitted call (each tool_call needs a
     # matching result) while only valid ones dispatch.
+    from agent.transports.video_read import VIDEO_READ_TOOL
+    _valid_names = {*agent.valid_tool_names, VIDEO_READ_TOOL}  # same set turn_tool_validation accepted
     _invalid_batch_calls = [
-        tc for tc in assistant_message.tool_calls if tc.function.name not in agent.valid_tool_names
+        tc for tc in assistant_message.tool_calls if tc.function.name not in _valid_names
     ] if _tvv.mixed_invalid_batch and not peer_refused else []
 
     assistant_msg, duplicate_previous_interim = stage_tool_call_message(
@@ -139,7 +152,7 @@ def run_tool_round(
                 ),
             })
         assistant_message.tool_calls = [
-            tc for tc in assistant_message.tool_calls if tc.function.name in agent.valid_tool_names
+            tc for tc in assistant_message.tool_calls if tc.function.name in _valid_names
         ]
 
     # Persist the tool-call turn before any tool side effects so resume sees the executed
@@ -162,6 +175,9 @@ def run_tool_round(
         # state; break rather than retry. No recorded cause means genuinely unknown.
         if getattr(agent, "_last_persistence_error_cause", None) is None:
             agent._last_persistence_error_cause = "unknown"
+        # An earlier round may already have acted: the explainer must not recommend a blind retry.
+        from agent.turn_tool_tally import note_unsaved_round
+        note_unsaved_round(agent)
         _turn_exit_reason = "session_persistence_failed"
         final_response = ""
         failed = True
@@ -178,24 +194,31 @@ def run_tool_round(
         with suppress(Exception):
             agent.stream_delta_callback(None)
 
-    # Opt-in (compression.prepare_ahead): when this response put the session near the trigger,
+    # compression.prepare_ahead (default on): when this response put the session near the trigger,
     # write the next compaction summary while the tools run. No-op otherwise; never raises.
     from agent.prepared_compaction import maybe_prepare
     maybe_prepare(agent, messages, origin="tool-batch")
 
     if peer_refused:
+        # Nothing dispatches, so nothing is recorded as attempted: one refusal result per staged call.
         append_peer_refusals(agent, assistant_message.tool_calls, messages)
     else:
-        agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+        from agent.tool_attempts import record_tool_attempts
+        with record_tool_attempts(agent, assistant_msg):
+            agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
     finish_tool_round(agent)
 
     if getattr(agent, "_incremental_persistence_failed", False):
-        # Tool result could not be made canonical: never send the in-memory result to
-        # the model or project later events from this turn.
+        # Tool result (or its dispatch record) could not be made canonical: never send the in-memory
+        # result to the model or project later events from this turn. Explain here: an empty reply over
+        # the tool-row tail would be relabelled pending_tool_result, whose copy invites a resend.
+        from agent.turn_finalizer import render_exit_explanation
+        from agent.turn_tool_tally import note_unsaved_round
+        note_unsaved_round(agent)
         _turn_exit_reason = "session_persistence_failed"
-        final_response = ""
+        final_response = render_exit_explanation(agent, _turn_exit_reason)
         failed = True
         return _verdict("break")
 
@@ -411,7 +434,7 @@ def _prepare_peer_batch(agent, tool_calls, effective_task_id: str) -> tuple:
     from agent.canonical_peer_tools import batch_allowed
     from agent.tool_executor import _canonical_tool_name, _parse_tool_call, _tc_name
     from tools.arg_coercion import coerce_tool_args
-    from tools.tool_search import TOOL_CALL_NAME
+    from tools.deferral import TOOL_CALL_NAME
 
     def as_emitted() -> list:
         return [(_tc_name(tc), getattr(getattr(tc, "function", None), "arguments", None)) for tc in tool_calls]
@@ -469,11 +492,27 @@ def _peer_final_args(agent, ref) -> tuple:
     return block, final
 
 
+def _flatten_probe(block: str) -> str:
+    """A deferred-schema probe's JSON payload as one plain string (error, parameters schema, hint);
+    a block that is no such payload (``... is not available in this session``) as it is."""
+    try:
+        probe = json.loads(block)
+    except (TypeError, ValueError):
+        return block
+    if not isinstance(probe, dict):
+        return block
+    return (
+        f"{probe.get('error', '')} Parameters schema: "
+        f"{json.dumps(probe.get('parameters', {}), ensure_ascii=False)}. "
+        f"{probe.get('hint', '')}"
+    ).strip()
+
+
 def append_peer_refusals(agent, tool_calls, messages: list, *, reasons: Optional[list] = None) -> None:
     """One refusal result per call, so the assistant turn keeps its matching results. Given
     ``reasons`` (:func:`_peer_argument_reasons`), each call states its own argument or scope block,
     or that a sibling's block stopped the batch, instead of the permission text."""
-    from agent.tool_executor import _append_skipped_tool_results, _flatten_probe, _tc_name
+    from agent.tool_executor import _append_skipped_tool_results, _tc_name
     from agent.tool_dispatch_helpers import make_tool_result_message
 
     if reasons is None:
@@ -484,4 +523,4 @@ def append_peer_refusals(agent, tool_calls, messages: list, *, reasons: Optional
         # No str.format over the block: it carries a JSON schema, braces included.
         result = (PEER_ARGUMENT_REFUSAL.replace("{name}", name).replace("{reason}", _flatten_probe(block)) if block
                   else PEER_SIBLING_REFUSAL.replace("{name}", name))
-        messages.append(make_tool_result_message(name, result, coalesce_tool_call_id(tc), effect_disposition="none"))
+        append_message(messages, make_tool_result_message(name, result, coalesce_tool_call_id(tc), effect_disposition="none"))

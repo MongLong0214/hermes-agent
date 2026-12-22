@@ -208,4 +208,4 @@ def test_the_gateways_own_open_through_the_assembly_converts(fork_db):
     before = lineage_view(fork_db)
     with runtime_owner(fork_db):
         _assembly_writer(fork_db)
-    assert stored(fork_db) == 1033 and lineage_view(fork_db, like=before) == before
+    assert stored(fork_db) == CURRENT_STAMP and lineage_view(fork_db, like=before) == before

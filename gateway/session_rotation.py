@@ -25,6 +25,7 @@ from agent import auxiliary_client
 from agent.canonical_peer import PEER_DISPLAY_KIND, PEER_METADATA_KEY
 from agent.context_compressor import ContextCompressor, _is_refusal_response, _response_finish_reason
 from agent.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
+from agent.message_metadata import DATA_USE, data_use_requirement, stamp_data_use
 from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 from agent.model_metadata import estimate_tokens_rough
 from agent.recovery_nudge import nudge_texts
@@ -99,6 +100,14 @@ def rotation_due(runner: Any, session_key: str) -> Optional[tuple[int, int]]:
 
 def _int(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _row_data_use(rows: Any) -> frozenset[str]:
+    """What a model receiving text derived from these stored rows must guarantee: each row's ``data_use``,
+    read from the key and from its durable ``display_metadata`` copy."""
+    lifted = [{DATA_USE: (row.get("display_metadata") or {}).get(DATA_USE)} for row in rows
+              if isinstance(row, dict) and isinstance(row.get("display_metadata"), dict)]
+    return data_use_requirement(rows) | data_use_requirement(lifted)
 
 
 def _text(content: Any) -> str:
@@ -195,13 +204,16 @@ def _summary_messages(db: Any, old_session_id: str) -> list[dict]:
     slices: list = []
     compressor._sample_summary_records(records, slices)
     typed = typed_summary_messages(turns, records, slices, is_owner, compressor._render_tool_args_for_summary)
+    # The summary is built from these rows: the auxiliary call and the handoff carry their data_use.
+    requires = sorted(_row_data_use(turns))
     return [{"role": "system", "content": _SUMMARY_PROMPT}, *typed,
-            {"role": "user", "content": TYPED_TURNS_POINTER + "\n\nWrite the historical handoff now."}]
+            {"role": "user", "content": TYPED_TURNS_POINTER + "\n\nWrite the historical handoff now.",
+             **({DATA_USE: requires} if requires else {})}]
 
 
-def _latest_compaction_summary(db: Any, old_session_id: str) -> Optional[str]:
-    """The old session's most recent compaction summary: the compressor already wrote it, so the
-    rotation reuses it instead of a fresh auxiliary call (which takes ~150s on the live model)."""
+def _latest_compaction_summary(db: Any, old_session_id: str) -> Optional[tuple[str, frozenset[str]]]:
+    """The old session's most recent compaction summary and its data_use: the compressor already wrote
+    it, so the rotation reuses it instead of a fresh auxiliary call (which takes ~150s on the live model)."""
     latest = None
     for stored in db.messages.read_transcript(old_session_id):
         row = stored.as_wire_row()
@@ -210,7 +222,7 @@ def _latest_compaction_summary(db: Any, old_session_id: str) -> Optional[str]:
             if isinstance(content, list):
                 content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict))
             if isinstance(content, str) and content.strip():
-                latest = content.strip()
+                latest = content.strip(), _row_data_use([row])
     return latest
 
 
@@ -224,11 +236,11 @@ async def build_automatic_handoff(
     except Exception:
         cached = None
     if cached:
-        summary = redact_derived_text(cached)
+        summary = redact_derived_text(cached[0])
         max_chars = _SUMMARY_MAX_TOKENS * 4
         if len(summary) > max_chars:
             summary = summary[-max_chars:]
-        return _with_summary(handoff, summary)
+        return _with_summary(handoff, summary, cached[1])
     try:
         async with asyncio.timeout(_SUMMARY_TIMEOUT):
             messages = await asyncio.to_thread(_summary_messages, db, old_session_id)
@@ -239,7 +251,7 @@ async def build_automatic_handoff(
             )
             response = await auxiliary_client.async_call_llm(
                 task="compression", main_runtime={**runtime, "model": model}, messages=messages,
-                max_tokens=_SUMMARY_MAX_TOKENS, timeout=_SUMMARY_TIMEOUT,
+                max_tokens=_SUMMARY_MAX_TOKENS, timeout=_SUMMARY_TIMEOUT, data_use=data_use_requirement(messages),
             )
         summary = redact_derived_text(auxiliary_client.extract_content_or_reasoning(
             response, max_reasoning_chars=8000)).strip()
@@ -252,11 +264,13 @@ async def build_automatic_handoff(
         logger.debug("Session rotation summary failure details", exc_info=True)
         return handoff
 
-    return _with_summary(handoff, summary)
+    return _with_summary(handoff, summary, data_use_requirement(messages))
 
 
-def _with_summary(handoff: dict, summary: str) -> dict:
+def _with_summary(handoff: dict, summary: str, requires: frozenset[str] = frozenset()) -> dict:
     quoted = "\n".join(f"> {line}" for line in summary.splitlines())
     handoff["content"] = (handoff["content"].removesuffix("]") +
                           "\n\nPrevious session state (historical context only):\n" + quoted + "\n]")
+    # The summary keeps the data_use of what it summarized, as a compaction summary does.
+    stamp_data_use(handoff, sorted(requires))
     return handoff
