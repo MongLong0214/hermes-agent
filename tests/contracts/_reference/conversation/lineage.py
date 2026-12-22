@@ -11,7 +11,9 @@ from datetime import UTC, datetime
 from typing import Any, Mapping, Optional, Sequence
 
 from persistence import CompressionBusy, CompressionPublishRefused, Conflict, ProfileScope, SessionId
-from persistence.conversation.lineage import CompressionChild
+from persistence.conversation.lineage import (
+    TARGET_BIND_MAX_LINEAGE_DEPTH, CompressionChild, TargetBindLineageError, target_bind_root_digest,
+)
 from persistence.conversation.messages import ConversationMessage, NewMessage, RowStamp
 from persistence.conversation.sessions import (
     AUTOMATIC_END_REASONS,
@@ -187,6 +189,27 @@ class InMemoryLineageRepository:
                 break
             current = row["parent_session_id"]
         return SessionId(walked[-1]) if walked else session_id
+
+    def target_bind_root(self, session_id: SessionId) -> SessionId:
+        table = _sessions_table(self._backend, self._backend.scope)
+        current, seen = str(session_id), set()
+        for _ in range(TARGET_BIND_MAX_LINEAGE_DEPTH):
+            if current in seen:
+                raise TargetBindLineageError("target bind lineage is cyclic")
+            seen.add(current)
+            row = table.get(current)
+            if row is None:
+                raise TargetBindLineageError("target bind session is unavailable")
+            parent = row["parent_session_id"]
+            if parent is None:
+                return SessionId(current)
+            if not isinstance(parent, str) or not parent:
+                raise TargetBindLineageError("target bind lineage is invalid")
+            current = parent
+        raise TargetBindLineageError("target bind lineage is ambiguous")
+
+    def target_bind_root_digest(self, session_id: SessionId) -> str:
+        return target_bind_root_digest(self.target_bind_root(session_id))
 
     def tool_rotation_root(self, session_id: SessionId) -> SessionId:
         table = _sessions_table(self._backend, self._backend.scope)

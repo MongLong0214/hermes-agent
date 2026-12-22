@@ -20,6 +20,7 @@ test runner at ``scripts/run_tests.sh``.
 
 import asyncio
 import atexit
+import contextlib
 import importlib
 import ipaddress
 import os
@@ -1899,6 +1900,31 @@ def _forbid_real_hermes_home_io(monkeypatch, request):
     from tests.home_io_guard import HomeIOGuard
 
     HomeIOGuard(lambda: _REAL_HERMES_ROOT_CANDIDATES, lambda: _REAL_INSTALLED_GUI_APPS).install(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _test_raw_connections_write_as_this_build(request, monkeypatch, _forbid_real_hermes_home_io):
+    """Every store this build opens is fenced at its generation, so a raw ``sqlite3.connect`` a test opens
+    to seed or corrupt a store stands in for this build's own writer and carries its fence function.
+    Only connections opened from test code get it: a production raw writer that forgets the function
+    still fails here as it would in use. The fence tests write raw at other generations themselves.
+    Requested after the home guard, which wraps ``sqlite3.connect`` too, so the caller seen here is the test."""
+    if request.module.__name__.startswith("tests.persistence_sqlite.fence."):
+        yield
+        return
+    from persistence.sqlite._fence import register_turn_fence_generation
+
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        if sys._getframe(1).f_globals.get("__name__", "").startswith("tests."):
+            with contextlib.suppress(AttributeError, sqlite3.Error):
+                register_turn_fence_generation(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    yield
 
 
 @pytest.fixture

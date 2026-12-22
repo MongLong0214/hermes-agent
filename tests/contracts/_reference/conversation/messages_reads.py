@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Iterator, Optional, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from dataclasses import replace
 
-from persistence import ProfileScope, RowVisibility
+from persistence import NotFound, ProfileScope, RowVisibility
 from session_rules.media import ARCHIVE_POINTER_MARKERS
 from persistence.conversation.messages import (
     CONTENT_JSON_PREFIX,
@@ -94,6 +94,35 @@ class MessageReadsMixin(MessageBase):
 
     def _ids(self, scope: ProfileScope, session_id: SessionId, include_lineage: bool) -> list[str]:
         return resume_lineage(self._backend, scope, str(session_id)) if include_lineage else [str(session_id)]
+
+    def open_user_tail(self, session_id: SessionId) -> tuple[TranscriptRow, ...]:
+        transcript = self._transcript(self._backend.scope, session_id)
+        rows = transcript.active() if transcript is not None else []
+        boundary = max((row.id for row in rows if row.message.role in ("assistant", "tool")), default=0)
+        return tuple(row.as_transcript_row(str(session_id)) for row in rows
+                     if row.id > boundary and row.message.role not in ("session_meta", "system"))
+
+    def _peer_ledger(self) -> dict[int, str]:
+        ledger: dict[int, str] = self._backend.scope_store(self._backend.scope).setdefault("peer_row_ledger", {})
+        return ledger
+
+    def admit_peer_row(self, message_id: MessageId, record: str) -> bool:
+        transcripts = self._ns(self._backend.scope)["transcripts"].values()
+        if not any(transcript.find(int(message_id)) for transcript in transcripts):
+            raise NotFound("message", str(message_id))
+        ledger = self._peer_ledger()
+        if int(message_id) in ledger:
+            return False
+        ledger[int(message_id)] = str(record)
+        return True
+
+    def admitted_peer_row(self, message_id: MessageId) -> Optional[str]:
+        return self._peer_ledger().get(int(message_id))
+
+    def admitted_peer_rows(self, session_id: SessionId) -> Mapping[MessageId, str]:
+        transcript = self._transcript(self._backend.scope, session_id)
+        return {MessageId(mid): record for mid, record in sorted(self._peer_ledger().items())
+                if transcript is not None and transcript.find(mid) is not None}
 
     def read_transcript(self, session_id: SessionId, request: TranscriptRead = TranscriptRead()) -> tuple[TranscriptRow, ...]:
         return self.read_transcript_page(session_id, request).rows
