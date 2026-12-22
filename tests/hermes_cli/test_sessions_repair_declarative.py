@@ -7,8 +7,8 @@ import pytest
 
 from hermes_cli import sessions_cmd
 from hermes_cli.web_server_sessions import _open_session_db_at_path
+from persistence.sqlite._fence import STORED_SCHEMA_VERSION
 from persistence_assembly import open_persistence, open_store_admin, profile_scope
-from tests.fixtures.storage_holder import schema_version
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
 
@@ -34,7 +34,7 @@ def _legacy_store(tmp_path, monkeypatch):
         for table in ('worker_receipts', 'worker_executions', 'session_admissions', 'runtime_epoch'):
             conn.execute(f'DROP TABLE {table}')
         conn.commit()
-        assert conn.execute('SELECT version FROM schema_version').fetchone()[0] == schema_version()
+        assert conn.execute('SELECT version FROM schema_version').fetchone()[0] == STORED_SCHEMA_VERSION
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(sessions_cmd, 'get_hermes_home', lambda: tmp_path)
     return path
@@ -151,5 +151,5 @@ def test_explicit_repair_restores_readonly_history(tmp_path, monkeypatch, backup
         assert [row.as_wire_row()['content'] for row in store.messages.read_transcript('retained')] == ['history survives']
         assert store.sessions.count_sessions() == 1
     with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute('SELECT version FROM schema_version').fetchone()[0] == schema_version()
+        assert conn.execute('SELECT version FROM schema_version').fetchone()[0] == STORED_SCHEMA_VERSION
     assert sessions_cmd._cmd_repair(SimpleNamespace(check_only=True)) in (None, 0)
