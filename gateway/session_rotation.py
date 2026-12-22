@@ -9,6 +9,11 @@ compression count: that count lives on the cached agent's compressor and restart
 gateway rebuilds the agent (every cross-process write evicts it), so it never sees the compactions
 a long-lived session has accumulated.
 
+The summary model takes about a minute, so the state summary is written while the session keeps
+answering (:class:`StateSummary`): it starts at :data:`PREPARE_RATIO` of the threshold, and a rotation
+that finds none yet waits for it before the session is held. What was said after it was read is quoted
+beside it.
+
 The new session opens with one system notice (:data:`HANDOFF_DISPLAY_KIND`) naming the previous
 session, summarizing its state and listing the last principal requests it never answered. An owner
 request carries its text. A canonical peer request carries only its event, author and channel.
@@ -19,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from agent import auxiliary_client
@@ -27,11 +33,12 @@ from agent.context_compressor import ContextCompressor, _is_refusal_response, _r
 from agent.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
 from agent.message_metadata import DATA_USE, data_use_requirement, stamp_data_use
 from agent.conversation_compression_scaffolding import is_user_role_scaffolding
-from agent.model_metadata import estimate_tokens_rough
 from agent.recovery_nudge import nudge_texts
 from agent.redact import redact_derived_text
 from gateway.canonical_store import _is_reload_notice
+from gateway.response_filters import is_intentional_silence_response
 from persistence.conversation.messages import TranscriptRead
+from persistence.core.identity import MessageId
 from session_rules.turns import is_compaction_summary_message
 
 logger = logging.getLogger(__name__)
@@ -44,11 +51,18 @@ HANDOFF_METADATA = {"system_notice": "session_rotation_handoff"}
 
 _HANDOFF_ITEMS = 5
 _ITEM_CHARS = 400
+_OWNER_LINE = "owner: "
 _SCANNED_ROWS = 200
 _OWNER_KINDS = (None, "", "owner_relay")  # Telegram owner rows; gateway.owner_relay.DISPLAY_KIND
 _SUMMARY_MAX_TOKENS = 4000
-_SUMMARY_TIMEOUT = 10.0
+# Production 2026-12-09..21: a 10 s limit with the session held lost the summary in 8 rotations out of 8.
+_SUMMARY_TIMEOUT = 900.0
+# A longer summary keeps its beginning: goals, constraints and current state come first.
+_SUMMARY_CHARS = 40_000
 _MAX_COMPACTIONS = 3
+# The summary is started once the last prompt reached this share of the rotation threshold.
+PREPARE_RATIO = 0.9
+_SINCE_LINES = 20
 _SUMMARY_PROMPT = (
     "Write a compact historical handoff for the next session, targeting at most 3000 tokens. "
     "Preserve active projects and their current state (including open PRs and runs with their IDs), "
@@ -61,9 +75,18 @@ _SUMMARY_PROMPT = (
 )
 
 
-def rotation_due(runner: Any, session_key: str) -> Optional[tuple[int, int]]:
-    """``(prompt_tokens, threshold)`` when the session's last real prompt reached the compaction
-    threshold, else None. The cached agent's compressor gives both when it is there (the threshold
+@dataclass(frozen=True)
+class StateSummary:
+    """The old session's state in prose, the data_use of the rows behind it, and the last row it read."""
+
+    text: str
+    requires: frozenset[str]
+    last_id: int
+
+
+def rotation_due(runner: Any, session_key: str, ratio: float = 1.0) -> Optional[tuple[int, int]]:
+    """``(prompt_tokens, threshold)`` when the session's last real prompt reached ``ratio`` of the
+    compaction threshold, else None. The cached agent's compressor gives both when it is there (the threshold
     it compacts at, the prompt its last call sent); the session entry keeps the last prompt across
     agent rebuilds, and ``compression.threshold_tokens`` is the threshold without an agent."""
     entry = getattr(runner.session_store, "_entries", {}).get(session_key)
@@ -81,7 +104,7 @@ def rotation_due(runner: Any, session_key: str) -> Optional[tuple[int, int]]:
     if threshold <= 0:
         compression = (runner._read_user_config() or {}).get("compression")
         threshold = _int(compression.get("threshold_tokens")) if isinstance(compression, dict) else 0
-    if threshold > 0 and tokens >= threshold:
+    if threshold > 0 and tokens >= threshold * ratio:
         return tokens, threshold
     # A session compacted this many times keeps only summaries of summaries: rotate it even when
     # compaction still keeps the prompt under budget (2026-12-02..08 one CEO session ran 6 days
@@ -131,14 +154,16 @@ def _request_of(row: dict, nudges: set) -> Optional[str]:
                 "re-read it from that channel)").format(
                     event=str(peer.get("event_id") or "?")[:12], author=str(peer.get("author_id") or "?")[:12],
                     channel=str(peer.get("channel_id") or "?"))
-    if kind not in _OWNER_KINDS:
-        return None  # notices, delegation deliveries, hidden prompts
+    if kind not in _OWNER_KINDS or (row.get("display_metadata") or {}).get("system_notice"):
+        # Notices, delegation deliveries, hidden prompts. A transcript rewrite that joins the notices
+        # opening a session drops their kind and keeps this mark.
+        return None
     text = _text(row.get("content")).strip()
     if not text or text in nudges:
         return None
     if len(text) > _ITEM_CHARS:
         text = text[:_ITEM_CHARS] + "…"
-    return "owner: " + text
+    return _OWNER_LINE + text
 
 
 def build_handoff(db: Any, old_session_id: str, tokens: int, threshold: int) -> dict:
@@ -149,19 +174,18 @@ def build_handoff(db: Any, old_session_id: str, tokens: int, threshold: int) -> 
     rows = [row.as_wire_row() for row in db.messages.read_transcript(
         old_session_id, TranscriptRead(latest=True, limit=_SCANNED_ROWS))]
     open_requests: list[str] = []
-    current: Optional[str] = None
+    waiting: list[str] = []  # what the next final text answers: one request, or the owner's messages in a row
     for row in rows:
         line = _request_of(row, nudges)
         if line is not None:
-            if current is not None:
-                open_requests.append(current)
-            current = line
-        elif (current is not None and row.get("role") == "assistant" and not row.get("tool_calls")
+            if waiting and not (line.startswith(_OWNER_LINE) and waiting[-1].startswith(_OWNER_LINE)):
+                open_requests += waiting
+                waiting = []
+            waiting.append(line)
+        elif (waiting and row.get("role") == "assistant" and not row.get("tool_calls")
               and _text(row.get("content")).strip()):
-            current = None  # answered: a final text, not commentary beside a tool call
-    if current is not None:
-        open_requests.append(current)
-    open_requests = open_requests[-_HANDOFF_ITEMS:]
+            waiting = []  # answered: a final text, not commentary beside a tool call
+    open_requests = (open_requests + waiting)[-_HANDOFF_ITEMS:]
     lines = [f"[IMPORTANT: This session was started automatically: the previous session "
              f"{old_session_id} reached {tokens} prompt tokens (compaction threshold {threshold}). "
              "Search it with session_search for earlier context."]
@@ -175,12 +199,10 @@ def build_handoff(db: Any, old_session_id: str, tokens: int, threshold: int) -> 
             "display_metadata": dict(HANDOFF_METADATA)}
 
 
-def _summary_messages(db: Any, old_session_id: str) -> list[dict]:
+def _summary_messages(rows: list[dict]) -> list[dict]:
     # The full active transcript can start with a compaction checkpoint or an earlier handoff.
-    # Read it separately so the request list is still available if the summary read fails.
     turns = []
-    for stored in db.messages.read_transcript(old_session_id):
-        row = stored.as_wire_row()
+    for row in rows:
         kind = row.get("display_kind")
         if (kind == PEER_DISPLAY_KIND or PEER_METADATA_KEY in (row.get("display_metadata") or {})
                 or _is_reload_notice(row)):
@@ -211,41 +233,29 @@ def _summary_messages(db: Any, old_session_id: str) -> list[dict]:
              **({DATA_USE: requires} if requires else {})}]
 
 
-def _latest_compaction_summary(db: Any, old_session_id: str) -> Optional[tuple[str, frozenset[str]]]:
-    """The old session's most recent compaction summary and its data_use: the compressor already wrote
-    it, so the rotation reuses it instead of a fresh auxiliary call (which takes ~150s on the live model)."""
-    latest = None
-    for stored in db.messages.read_transcript(old_session_id):
-        row = stored.as_wire_row()
+def _latest_compaction_summary(rows: list[dict]) -> Optional[StateSummary]:
+    """The old session's most recent compaction summary: what a failed model call leaves to hand over."""
+    for row in reversed(rows):
         if row.get("role") == "user" and is_compaction_summary_message(row):
-            content = row.get("content")
-            if isinstance(content, list):
-                content = "\n".join(p.get("text", "") for p in content if isinstance(p, dict))
-            if isinstance(content, str) and content.strip():
-                latest = content.strip(), _row_data_use([row])
-    return latest
+            text = _text(row.get("content")).strip()
+            if text:
+                return StateSummary(redact_derived_text(text)[:_SUMMARY_CHARS], _row_data_use([row]), row["id"])
+    return None
 
 
-async def build_automatic_handoff(
-    runner: Any, db: Any, source: Any, session_key: str, old_session_id: str, due: tuple[int, int],
-) -> dict:
-    """Add a best-effort state summary to the request notice before the new route is published."""
-    handoff = await asyncio.to_thread(build_handoff, db, old_session_id, *due)
+async def write_state_summary(
+    runner: Any, db: Any, source: Any, session_key: str, session_id: str,
+) -> Optional[StateSummary]:
+    """Summarize the session for its successor. Reads the store and calls the compression model; the
+    session is not held meanwhile. None when there is nothing to hand over. Never raises."""
+    rows: list[dict] = []
     try:
-        cached = await asyncio.to_thread(_latest_compaction_summary, db, old_session_id)
-    except Exception:
-        cached = None
-    if cached:
-        summary = redact_derived_text(cached[0])
-        max_chars = _SUMMARY_MAX_TOKENS * 4
-        if len(summary) > max_chars:
-            summary = summary[-max_chars:]
-        return _with_summary(handoff, summary, cached[1])
-    try:
+        rows = await asyncio.to_thread(
+            lambda: [stored.as_wire_row() for stored in db.messages.read_transcript(session_id)])
+        messages = await asyncio.to_thread(_summary_messages, rows)
+        if not messages:
+            return None
         async with asyncio.timeout(_SUMMARY_TIMEOUT):
-            messages = await asyncio.to_thread(_summary_messages, db, old_session_id)
-            if not messages:
-                return handoff
             model, runtime = await asyncio.to_thread(
                 runner._resolve_session_agent_runtime, source=source, session_key=session_key, record_notice=False,
             )
@@ -253,24 +263,44 @@ async def build_automatic_handoff(
                 task="compression", main_runtime={**runtime, "model": model}, messages=messages,
                 max_tokens=_SUMMARY_MAX_TOKENS, timeout=_SUMMARY_TIMEOUT, data_use=data_use_requirement(messages),
             )
-        summary = redact_derived_text(auxiliary_client.extract_content_or_reasoning(
+        text = redact_derived_text(auxiliary_client.extract_content_or_reasoning(
             response, max_reasoning_chars=8000)).strip()
-        if (_response_finish_reason(response) == "length" or _is_refusal_response(response, summary)
-                or not summary or estimate_tokens_rough(summary) > _SUMMARY_MAX_TOKENS):
-            logger.debug("Session rotation summary for %s was unusable", old_session_id)
-            return handoff
+        if text and _response_finish_reason(response) != "length" and not _is_refusal_response(response, text):
+            logger.info("Session rotation summary for %s is ready (%d chars)", session_id, len(text))
+            return StateSummary(text[:_SUMMARY_CHARS], data_use_requirement(messages), rows[-1]["id"])
+        logger.warning("Session rotation summary for %s was unusable", session_id)
     except Exception as exc:
-        logger.warning("Session rotation summary for %s failed (%s)", old_session_id, type(exc).__name__)
+        logger.warning("Session rotation summary for %s failed (%s)", session_id, type(exc).__name__)
         logger.debug("Session rotation summary failure details", exc_info=True)
-        return handoff
-
-    return _with_summary(handoff, summary, data_use_requirement(messages))
+    return _latest_compaction_summary(rows)
 
 
-def _with_summary(handoff: dict, summary: str, requires: frozenset[str] = frozenset()) -> dict:
-    quoted = "\n".join(f"> {line}" for line in summary.splitlines())
-    handoff["content"] = (handoff["content"].removesuffix("]") +
-                          "\n\nPrevious session state (historical context only):\n" + quoted + "\n]")
-    # The summary keeps the data_use of what it summarized, as a compaction summary does.
-    stamp_data_use(handoff, sorted(requires))
+def add_summary(handoff: dict, db: Any, old_session_id: str, summary: StateSummary) -> dict:
+    """Add the state summary, and the requests and final answers recorded after it was read."""
+    nudges = set(nudge_texts().values())
+    rows = [row.as_wire_row() for row in db.messages.read_transcript(
+        old_session_id, TranscriptRead(after_id=MessageId(summary.last_id)))]
+    since = []
+    for row in rows:
+        line = _request_of(row, nudges)
+        answer = _text(row.get("content")).strip()
+        if line is None and row.get("role") == "assistant" and not row.get("tool_calls") and answer:
+            if is_intentional_silence_response(answer):  # nothing was said, and the event needed nothing
+                since = since[:-1]
+                continue
+            line = "you: " + (answer if len(answer) <= _ITEM_CHARS else answer[:_ITEM_CHARS] + "…")
+        if line is not None:
+            since.append((line, row))
+    since = since[-_SINCE_LINES:]
+    parts = ["Previous session state (historical context only):", _quoted(summary.text)]
+    if since:
+        parts += ["Said after that state was written, oldest first:",
+                  _quoted(redact_derived_text("\n".join(f"- {line}" for line, _row in since)))]
+    handoff["content"] = handoff["content"].removesuffix("]") + "\n\n" + "\n".join(parts) + "\n]"
+    # The handoff keeps the data_use of what it quotes, as a compaction summary does.
+    stamp_data_use(handoff, sorted(summary.requires | _row_data_use([row for _line, row in since])))
     return handoff
+
+
+def _quoted(text: str) -> str:
+    return "\n".join(f"> {line}" for line in text.splitlines())

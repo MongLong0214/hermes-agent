@@ -403,20 +403,9 @@ class GatewaySessionCommandsMixin:
 
     def _on_session_idle(self, session_key: str) -> None:
         """A turn on ``session_key`` has ended and nothing else holds it: rotate it if it is aged."""
-        from gateway.session_rotation import rotation_due
         entry = getattr(self.session_store, "_entries", {}).get(session_key)
-        source = getattr(entry, "origin", None)
-        if not isinstance(source, SessionSource) or not self._session_idle(session_key):
+        if not isinstance(getattr(entry, "origin", None), SessionSource) or not self._session_idle(session_key):
             return
-        # Under multiplexing the threshold is the session's own profile's: the rotation checks it in
-        # that scope. Otherwise it is checked here, so an idle session that is not aged costs no task.
-        if self._profile_scope_key_for_source(source) is None:
-            try:
-                if rotation_due(self, session_key) is None:
-                    return
-            except Exception:
-                logger.debug("Session rotation check failed for %s", session_key, exc_info=True)
-                return
         tasks = getattr(self, "_session_rotation_tasks", None)
         if tasks is None:
             tasks = self._session_rotation_tasks = set()
@@ -426,14 +415,24 @@ class GatewaySessionCommandsMixin:
 
     async def _rotate_aged_session(self, session_key: str) -> bool:
         """Rotate an aged, idle session through the ``/new`` path, open the new one with its handoff,
-        reconnect MCP, then hand the session to anything that queued meanwhile.
-        Everything up to marking the session rotating runs without an await, so no turn is admitted
-        between the idle check and the mark. True when it rotated."""
+        reconnect MCP, then hand the session to anything that queued meanwhile. The state summary is
+        awaited first, with the session still answering; a turn that took it meanwhile ends in another
+        idle check, which finds the summary ready.
+        Everything from the last idle check up to marking the session rotating runs without an await,
+        so no turn is admitted between the two. True when it rotated."""
         entry = getattr(self.session_store, "_entries", {}).get(session_key)
         source = getattr(entry, "origin", None)
+        if not isinstance(source, SessionSource) or self._session_key_for_source(source) != session_key:
+            return False
+        try:
+            async with self._async_profile_scope_for_source(source):
+                if not await self._prepare_rotation(session_key, source, entry.session_id):
+                    return False
+        except Exception:
+            logger.warning("Session rotation check failed for %s", session_key, exc_info=True)
+            return False
         lock = self._rotation_lock(session_key)
-        if (not isinstance(source, SessionSource) or lock.locked() or not self._session_idle(session_key)
-                or self._session_key_for_source(source) != session_key):
+        if lock.locked() or not self._session_idle(session_key):
             return False
         await lock.acquire()  # free, so it returns without yielding: nothing is admitted before the mark
         self._mark_rotating(session_key)
@@ -449,10 +448,37 @@ class GatewaySessionCommandsMixin:
             # What queued behind the rotation runs now, in order, before any new canonical event.
             self._dispatch_queued_turn_after_peer_turn(session_key)
 
+    def _rotation_summaries(self) -> dict:
+        """Per session key: the session id and the task writing its state summary for a successor."""
+        held = getattr(self, "_session_rotation_summaries", None)
+        if held is None:
+            held = self._session_rotation_summaries = {}
+        return held
+
+    async def _prepare_rotation(self, session_key: str, source: SessionSource, session_id: str) -> bool:
+        """Have the state summary written once the session nears its threshold (one attempt per session).
+        True when the session is due, its summary settled."""
+        from gateway.session_rotation import PREPARE_RATIO, rotation_due, write_state_summary
+        # Off the loop: the compaction count reads the whole transcript.
+        if await asyncio.to_thread(rotation_due, self, session_key, PREPARE_RATIO) is None:
+            return False
+        held = self._rotation_summaries()
+        prepared = held.get(session_key)
+        if prepared is None or prepared[0] != session_id:
+            db = self.session_store._persistence_for_key(session_key)
+            if db is not None:
+                if prepared is not None:
+                    prepared[1].cancel()
+                prepared = held[session_key] = (session_id, asyncio.ensure_future(
+                    write_state_summary(self, db, source, session_key, session_id)))
+        if prepared is not None:
+            await asyncio.wait([prepared[1]])
+        return await asyncio.to_thread(rotation_due, self, session_key) is not None
+
     async def _rotate_marked_session(self, session_key: str, source: SessionSource) -> bool:
         """The rotation itself, in the session's profile scope (its config, state.db and secrets)."""
-        from gateway.session_rotation import build_automatic_handoff, rotation_due
-        due = rotation_due(self, session_key)
+        from gateway.session_rotation import add_summary, build_handoff, rotation_due
+        due = await asyncio.to_thread(rotation_due, self, session_key)
         entry = getattr(self.session_store, "_entries", {}).get(session_key)
         if due is None or entry is None:
             return False
@@ -462,10 +488,13 @@ class GatewaySessionCommandsMixin:
                     session_key, old_sid, *due)
         # The store handle the session's rows live in (under multiplexing, its own profile's state.db).
         db = self.session_store._persistence_for_key(session_key)
+        summary_sid, writing = self._rotation_summaries().pop(session_key, (None, None))
         handoff = None
         if db is not None:
             try:
-                handoff = await build_automatic_handoff(self, db, source, session_key, old_sid, due)
+                handoff = await asyncio.to_thread(build_handoff, db, old_sid, *due)
+                if summary_sid == old_sid and writing.done() and not writing.cancelled() and writing.result():
+                    handoff = await asyncio.to_thread(add_summary, handoff, db, old_sid, writing.result())
             except Exception:
                 logger.warning("Session rotation handoff for %s could not be read", old_sid, exc_info=True)
         await self._reset_session_for_event(event)

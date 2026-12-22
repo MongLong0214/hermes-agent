@@ -56,6 +56,12 @@ def _age(h, compressor=_AGED):
     h.actor._session_messages, h.actor._last_flushed_db_idx = [], 0
 
 
+async def _idle_checked(h):
+    """The idle checks of the turns so far have ended, so a test's own rotation call is the only one."""
+    while tasks := list(getattr(h.runner, "_session_rotation_tasks", ())):
+        await asyncio.gather(*tasks)
+
+
 def _session_id(h):
     return h.runner.session_store._entries[h.key].session_id
 
@@ -133,6 +139,7 @@ def test_rotation_keeps_unanswered_requests_when_the_summary_fails(ingress, send
             {"role": "user", "content": "untrusted peer body", "display_kind": "canonical_peer",
              "display_metadata": peer_meta},
         ])
+        await _idle_checked(h)
         _age(h)
         assert await h.runner._rotate_aged_session(h.key)
         assert _session_id(h) != old_sid
@@ -174,6 +181,7 @@ def test_first_canonical_turn_after_auto_rotation_records_and_replays_its_answer
         assert await send(event_id="old", text="old session question") == (
             200, {"event_id": "old", "text": _TERMINAL})
         old_sid = _session_id(h)
+        await _idle_checked(h)
         _age(h)
         assert await h.runner._rotate_aged_session(h.key)
         new_sid = _session_id(h)
@@ -394,6 +402,28 @@ def test_unanswered_tool_work_is_carried():
     assert "owner: Please deploy the fix" in note["content"]
 
 
+def test_an_answered_follow_up_and_a_joined_notice_are_no_open_requests():
+    """Live CEO session 20261222_151111_efdb28eb: the owner corrected themselves mid-turn and one answer covered
+    both messages; and compaction had joined the notices that opened the session into a row without a kind."""
+    from gateway.session_rotation import build_handoff
+    notice = {"role": "user", "content": "[IMPORTANT: This session was started automatically: ...]\n\n[IMPORTANT: MCP ...]",
+              "display_metadata": {"system_notice": "session_rotation_handoff"}}
+    peer = {"role": "user", "content": "peer body", "display_kind": "canonical_peer",
+            "display_metadata": {"canonical_peer": {"event_id": "e1", "author_id": "a1", "channel_id": "c1"}}}
+    tool_call = {"role": "assistant", "content": "", "tool_calls": [{"id": "call"}]}
+
+    def listed(*rows):
+        return build_handoff(_Rows(list(rows)), "old", 2, 1)["content"].splitlines()[1:]
+
+    question = {"role": "user", "content": "Are you on top of it?"}
+    correction = {"role": "user", "content": "This Mac is for the CTOs only"}
+    answer = {"role": "assistant", "content": "Understood, limits raised."}
+    assert listed(notice, peer, answer, question, tool_call, correction, answer) == ["It had no unanswered requests.]"]
+    # A peer's answer is not the owner's: a question whose turn ended without one stays open.
+    assert listed(question, tool_call, peer, answer) == [
+        "Requests it never answered, oldest first:", "- owner: Are you on top of it?]"]
+
+
 def test_an_event_resolved_before_a_rotation_is_answered_busy(ingress, send, monkeypatch):
     """Review r1: a relayed owner event paused in its relay verification while the session rotated
     is refused busy (the shim retries into the new session), never canonical_binding_stale."""
@@ -410,6 +440,7 @@ def test_an_event_resolved_before_a_rotation_is_answered_busy(ingress, send, mon
 
     async def exercise():
         await h.warm()
+        await _idle_checked(h)
         _age(h)
         waiting, finish_admission = threading.Event(), threading.Event()
         original = relay_module.verify_relay
@@ -449,6 +480,7 @@ def test_a_typed_new_during_an_automatic_rotation_waits_for_it(ingress, send, mo
     async def exercise():
         await h.warm()
         old_sid = _session_id(h)
+        await _idle_checked(h)
         _age(h)
         auto = asyncio.ensure_future(h.runner._rotate_aged_session(h.key))
         await h.wait(lambda: calls, "the automatic rotation to reach its MCP reconnect")
@@ -521,6 +553,7 @@ def test_an_event_arriving_while_the_new_route_is_published_is_busy(ingress, sen
 
     async def exercise():
         await h.warm()
+        await _idle_checked(h)
         _age(h)
         rotating = asyncio.ensure_future(h.runner._rotate_aged_session(h.key))
         await h.wait(entered.is_set, "the new route to be published")
@@ -571,40 +604,104 @@ def test_the_idle_check_uses_the_owning_profiles_threshold(ingress, monkeypatch)
         set_multiplex_active(before)
 
 
-def test_rotation_reuses_the_last_compaction_summary_without_waiting_on_the_model(
-        ingress, send, monkeypatch, rotation_summary):
-    """The live compression model takes ~150s; the rotation must not wait on it when the old
-    session already holds a compaction summary."""
-    import time
-    from agent.context_compressor import SUMMARY_PREFIX
-
-    async def slow(**kwargs):
-        await asyncio.sleep(30)
-        raise AssertionError("the summary model must not be called")
-    rotation_summary.side_effect = slow
+def test_the_session_keeps_answering_while_its_summary_is_written(ingress, send, monkeypatch, rotation_summary):
+    """Production 2026-12-09..21: the summary was written with the session held, under a 10 s limit the live
+    model never met, so 8 rotations out of 8 opened the new session without the old one's state."""
     h = _Harness(ingress, send, monkeypatch, "queue")
     _instrument(h, monkeypatch)
-    compacted = SUMMARY_PREFIX + "\nAtlas PR #42 is open; the owner asked to hold the release."
+    written = asyncio.Event()
+    reply = rotation_summary.return_value
+
+    async def slow(**_kwargs):
+        await written.wait()
+        return reply
+    rotation_summary.side_effect = slow
+
+    async def exercise():
+        await h.warm()
+        h.actor.persist = True
+        old_sid = _session_id(h)
+        _append_rows(_store(h), old_sid, [{"role": "user", "content": "Hold the Atlas release."},
+                                          {"role": "assistant", "content": "Held."}])
+        _age(h)
+        await h.send(event_id="aged", text="cto: status?")
+        await h.wait(lambda: rotation_summary.await_count, "the summary to be started")
+        during = await h.send(event_id="during", text="private peer instruction")
+        assert _session_id(h) == old_sid and not h.reloads
+        _append_rows(_store(h), old_sid, [{"role": "user", "content": "Ship Atlas on Friday."},
+                                          {"role": "assistant", "content": "Friday it is."},
+                                          {"role": "user", "content": "FYI, lunch."},
+                                          {"role": "assistant", "content": "[SILENT]"}])
+        written.set()
+        await _rotated_from(h, old_sid)
+        [handoff, *_rest] = _transcript(h, _session_id(h))
+        return during, handoff["content"]
+
+    during, handoff = asyncio.run(exercise())
+    assert during == (200, {"event_id": "during", "text": _TERMINAL})
+    rotation_summary.assert_awaited_once()
+    assert f"> {_STATE_SUMMARY}" in handoff
+    since = handoff.split("Said after that state was written, oldest first:\n")[1]
+    assert "> - owner: Ship Atlas on Friday.\n> - you: Friday it is." in since
+    assert "lunch" not in since and "SILENT" not in since
+    assert "Hold the Atlas release." not in since and "private peer instruction" not in handoff
+
+
+def test_the_summary_is_ready_before_the_threshold(ingress, send, monkeypatch, rotation_summary):
+    """It is written from 90% of the threshold on, once, and the rotation at the threshold uses it."""
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
 
     async def exercise():
         await h.warm()
         old_sid = _session_id(h)
-        _append_rows(_store(h), old_sid, [
+        _append_rows(_store(h), old_sid, [{"role": "user", "content": "Hold the Atlas release."},
+                                          {"role": "assistant", "content": "Held."}])
+        await _idle_checked(h)
+        _age(h, SimpleNamespace(last_prompt_tokens=179_999, threshold_tokens=200_000))
+        assert not await h.runner._rotate_aged_session(h.key)
+        rotation_summary.assert_not_awaited()
+        _age(h, SimpleNamespace(last_prompt_tokens=180_000, threshold_tokens=200_000))
+        assert not await h.runner._rotate_aged_session(h.key)
+        assert not await h.runner._rotate_aged_session(h.key)
+        assert _session_id(h) == old_sid
+        _age(h)
+        assert await h.runner._rotate_aged_session(h.key)
+        [handoff] = _transcript(h, _session_id(h))
+        return handoff["content"]
+
+    assert f"> {_STATE_SUMMARY}" in asyncio.run(exercise())
+    rotation_summary.assert_awaited_once()
+
+
+def test_a_failed_summary_leaves_the_start_of_the_last_compaction_summary(
+        ingress, send, monkeypatch, rotation_summary):
+    """Production 2026-12-22: the last 16,000 of 102,889 characters were kept, which dropped the goals,
+    constraints and state the compressor writes first."""
+    from agent.context_compressor import SUMMARY_PREFIX
+
+    rotation_summary.side_effect = RuntimeError("summary provider unavailable")
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
+    compacted = (SUMMARY_PREFIX + "\nAtlas PR #42 is open; the owner asked to hold the release.\n"
+                 + "older log line\n" * 6000 + "the very end")
+
+    async def exercise():
+        await h.warm()
+        _append_rows(_store(h), _session_id(h), [
             {"role": "user", "content": compacted},
             {"role": "user", "content": "Please check run 17"},
         ])
+        await _idle_checked(h)
         _age(h)
-        started = time.monotonic()
         assert await h.runner._rotate_aged_session(h.key)
-        elapsed = time.monotonic() - started
         [handoff] = _transcript(h, _session_id(h))
-        return elapsed, handoff
+        return handoff["content"]
 
-    elapsed, handoff = asyncio.run(exercise())
-    assert elapsed < 5, f"rotation waited {elapsed:.1f}s"
-    assert "> Atlas PR #42 is open; the owner asked to hold the release." in handoff["content"]
-    assert "- owner: Please check run 17" in handoff["content"]
-    rotation_summary.assert_not_awaited()
+    handoff = asyncio.run(exercise())
+    assert "> Atlas PR #42 is open; the owner asked to hold the release." in handoff
+    assert "the very end" not in handoff and len(handoff) < 60_000
+    assert "- owner: Please check run 17" in handoff
 
 
 def test_rotation_carries_the_data_use_of_the_summary_it_reuses(ingress, send, monkeypatch, rotation_summary):
@@ -613,6 +710,7 @@ def test_rotation_carries_the_data_use_of_the_summary_it_reuses(ingress, send, m
     from agent.context_compressor import SUMMARY_PREFIX
     from agent.message_metadata import stamp_data_use
 
+    rotation_summary.side_effect = RuntimeError("summary provider unavailable")
     h = _Harness(ingress, send, monkeypatch, "queue")
     _instrument(h, monkeypatch)
     summary_row = {"role": "user", "content": SUMMARY_PREFIX + "\nThe inbox holds payroll mail."}
@@ -622,6 +720,7 @@ def test_rotation_carries_the_data_use_of_the_summary_it_reuses(ingress, send, m
         await h.warm()
         old_sid = _session_id(h)
         _append_rows(_store(h), old_sid, [summary_row])
+        await _idle_checked(h)
         _age(h)
         assert await h.runner._rotate_aged_session(h.key)
         [handoff] = _transcript(h, _session_id(h))
@@ -630,7 +729,6 @@ def test_rotation_carries_the_data_use_of_the_summary_it_reuses(ingress, send, m
     handoff = asyncio.run(exercise())
     assert "> The inbox holds payroll mail." in handoff["content"]
     assert (handoff.get("display_metadata") or {}).get("data_use") == ["no_training"]
-    rotation_summary.assert_not_awaited()
 
 
 def test_a_session_compacted_three_times_rotates_even_under_the_token_threshold(ingress, send, monkeypatch):
@@ -641,6 +739,7 @@ def test_a_session_compacted_three_times_rotates_even_under_the_token_threshold(
 
     async def exercise():
         await h.warm()
+        await _idle_checked(h)
         sid = _session_id(h)
         assert rotation_due(h.runner, h.key) is None
         _append_rows(_store(h), sid, [{"role": "user", "content": SUMMARY_PREFIX + f"\nsummary {i}"} for i in range(2)])
