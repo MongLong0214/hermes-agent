@@ -738,9 +738,19 @@ class GatewayBusySessionMixin:
         (:meth:`_take_queued_event_for_claim`). While the gateway drains, its drain gate refuses the
         head before the claim (a wake admitted before the drain runs, as everywhere) and the head is
         then kept for the shutdown flush (:meth:`_end_unclaimed_reservation`). Nothing happens while
-        the session is running anything else."""
+        the session is running anything else.
+
+        An owner message the session authority already holds in its durable FIFO arrived before the
+        adapter's head and goes first. Reserving the slot for the head would stop it for good: the
+        authority waits for the slot, and the head waits for the adapter task that is waiting on the
+        authority, so neither message is answered. The authority's FIFO is live until then, which is
+        what refuses a new peer event meanwhile (:meth:`_durable_input_holds_session`), and the adapter
+        hands on its own queue when that turn ends, as after any owner turn."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         if self._is_session_running(session_key):
+            return
+        if self._durable_input_holds_session(session_key):
+            logger.info("Session %s released by a canonical peer turn: its durable input goes first", session_key)
             return
         adapter = self._adapter_holding_pending(session_key)
         if adapter is None:

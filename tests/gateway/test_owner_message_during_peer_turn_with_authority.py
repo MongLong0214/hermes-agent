@@ -22,6 +22,8 @@ _SECOND = "owner: second"
 def _with_authority(ingress, send, monkeypatch, mode):
     """The harness, recording every message that took the authority's busy FIFO path."""
     h = _Harness(ingress, send, monkeypatch, mode)
+    # The authority's native admission asks with ``allow_adapter_delegation``; the owner stays authorized.
+    monkeypatch.setattr(h.runner, "_is_user_authorized_for_source", lambda source, **_kwargs: True)
     h.fifo_admissions = []
     admit_to_fifo = h.runner._hm_admit_to_fifo
 
@@ -46,6 +48,28 @@ def _answers(h, text=_TERMINAL):
     return [reply for reply in h.owner_replies() if reply[1] == text]
 
 
+def _state(h):
+    """What a timeout should show: the turns that ran, the replies, both queues and the durable FIFO."""
+    authority = getattr(h.runner, "session_authority", None)
+    rows = []
+    if authority is not None:
+        for sid in list(authority.sessions):
+            rows += [(row.status, getattr(row, "outcome", None))
+                     for row in authority.persistence.admissions.list(session_id=sid, pending_only=False)]
+    state = h.runner._peek_session_state(h.key)
+    return {"calls": h.actor.calls, "replies": h.owner_replies(), "queued": h.queued(),
+            "running": h.runner._is_session_running(h.key),
+            "slot_event": getattr(getattr(state, "turn", None), "event", None) and state.turn.event.text,
+            "fifo_admissions": h.fifo_admissions, "admissions": rows}
+
+
+async def _until(h, predicate, what):
+    try:
+        await h.wait(predicate, what)
+    except pytest.fail.Exception:
+        pytest.fail(f"timed out waiting for {what}: {_state(h)}")
+
+
 @pytest.mark.parametrize("mode", _MODES)
 def test_owner_text_during_a_peer_turn_goes_through_the_authority_fifo_and_is_answered_once(
         ingress, send, monkeypatch, mode):
@@ -63,7 +87,7 @@ def test_owner_text_during_a_peer_turn_goes_through_the_authority_fifo_and_is_an
         assert _answers(h) == []
         h.release.set()
         result = await peer
-        await h.wait(lambda: len(h.actor.calls) == 3 and _answers(h), "the owner turn to be answered")
+        await _until(h, lambda: len(h.actor.calls) == 3 and _answers(h), "the owner turn to be answered")
         await asyncio.sleep(0.5)  # a duplicate run or reply would land now
         return result
 
@@ -84,15 +108,17 @@ def test_owner_messages_during_a_peer_turn_keep_their_order_through_the_authorit
         await h.warm()
         peer = await h.peer_turn_running()
         await h.adapter.handle_message(h.owner_event())
-        await h.wait(lambda: len(h.fifo_admissions) == 1, "the first owner message to reach the FIFO")
+        # The first one waits in the authority's durable FIFO, its adapter task still holding the session,
+        # so the second reaches the adapter's busy handler, as it would in production.
+        await _until(h, lambda: len(h.fifo_admissions) == 1, "the first owner message to reach the FIFO")
         await h.adapter.handle_message(h.owner_event(_SECOND, message_id="m2"))
         await asyncio.sleep(0.5)
         _no_busy_verbs(h)
-        assert [text for text, _busy in h.fifo_admissions] == [_OWNER_TEXT, _SECOND]
+        assert h.fifo_admissions[0] == (_OWNER_TEXT, True)
         assert h.actor.calls == ["hello"]
         h.release.set()
         result = await peer
-        await h.wait(lambda: len(h.actor.calls) == 4 and len(_answers(h)) == 2, "both owner turns to be answered")
+        await _until(h, lambda: len(h.actor.calls) == 4 and len(_answers(h)) == 2, "both owner turns to be answered")
         await asyncio.sleep(0.5)
         return result
 
