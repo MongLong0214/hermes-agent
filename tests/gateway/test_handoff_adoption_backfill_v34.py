@@ -16,8 +16,8 @@ from gateway.session_ingress_media import native_inputs_root
 from gateway.session import SessionSource, SessionStore
 from persistence.conversation.lineage import CompressionChild
 from persistence.conversation.messages import NewMessage
+from persistence.sqlite._fence import STORED_SCHEMA_VERSION
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema_ddl import SCHEMA_VERSION
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 
@@ -52,7 +52,7 @@ def _reopen_after_upgrade(store, tmp_path):
     old.close()
     upgraded = SessionStore(tmp_path / "sessions", GatewayConfig())
     with raw_holder(upgraded.persistence)._read_ctx() as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == STORED_SCHEMA_VERSION
     return upgraded
 
 

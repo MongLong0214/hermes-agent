@@ -286,7 +286,10 @@ async def main():
         )
         if fault == "archive-memory":
             # Large archived payloads must stay in SQLite, not become a Python baseline.
+            from persistence.sqlite._fence import register_turn_fence_generation
+
             with sqlite3.connect(HOME / "state.db") as conn:
+                register_turn_fence_generation(conn)
                 conn.executemany(
                     "INSERT INTO messages (session_id, role, content, timestamp, active, compacted) "
                     "VALUES (?, 'user', ?, 1, 0, 1)",
