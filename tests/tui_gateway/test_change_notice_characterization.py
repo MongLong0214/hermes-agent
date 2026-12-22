@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from persistence_assembly import open_persistence, profile_scope
+from persistence.sqlite._fence import register_turn_fence_generation
 from tui_gateway import server
 from tui_gateway.change_notice_log import (
     MAX_DELTA_SESSION_IDS,
@@ -43,6 +44,7 @@ def _new_store(home: Path, rows) -> Path:
         pass
     db = home / "state.db"
     with closing(sqlite3.connect(db)) as conn:
+        register_turn_fence_generation(conn)  # a module fixture runs before conftest's per-test wrapper
         conn.executemany(_INSERT, rows)
         conn.commit()
     return db

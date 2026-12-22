@@ -18,6 +18,7 @@ from fastapi import HTTPException
 from hermes_cli.web_server_sessions import _open_session_db_at_path
 from persistence.conversation.sessions import SessionQuery, SessionWindow
 from persistence_assembly import open_persistence, open_store_admin, profile_scope
+from persistence.sqlite._fence import STORED_SCHEMA_VERSION
 from tests.fixtures.storage_holder import (
     browse_budgets,
     browse_integrity_scan,
@@ -153,7 +154,7 @@ def test_version_bump_migration_is_additive_and_idempotent(tmp_path):
 
     for _ in range(2):
         with open_persistence(profile_scope(home=path.parent)) as store, raw_holder(store)._read_ctx() as conn:
-            assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == schema_version()
+            assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == STORED_SCHEMA_VERSION
             assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
     assert set(_ADDED_TABLES) <= _tables(path)
     with closing(sqlite3.connect(path)) as conn:
@@ -165,7 +166,7 @@ def test_version_bump_migration_is_additive_and_idempotent(tmp_path):
     other = _pre_merge_store(tmp_path / "other" / "state.db")
     _open_session_db_at_path(other, read_only=True).close()
     with open_persistence(profile_scope(home=other.parent)) as store, raw_holder(store)._read_ctx() as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == schema_version()
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == STORED_SCHEMA_VERSION
 
 
 def test_messages_route_for_lagging_profile(monkeypatch, tmp_path):
