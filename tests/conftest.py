@@ -1927,6 +1927,20 @@ def _test_raw_connections_write_as_this_build(request, monkeypatch, _forbid_real
     yield
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _darwin_holder_scan_keeps_real_threads():
+    """Tests replace ``threading.Thread`` with stubs that run inline or never start. The macOS holder scan
+    starts its walk while holding its lock, so an inline stub deadlocks every store open. It gets its own
+    view of ``threading``; tests of the scan itself still patch that view."""
+    if sys.platform == "darwin":
+        from types import SimpleNamespace
+
+        from persistence.sqlite._state import darwinfds
+
+        darwinfds.threading = SimpleNamespace(**vars(threading))
+    yield
+
+
 @pytest.fixture
 def real_bash() -> str:
     """A bash that runs shell scripts: on the Windows runners PATH resolves ``bash`` to
