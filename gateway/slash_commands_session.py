@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import shlex
+import time
 from typing import Any, Literal, Optional, Union
 
 from agent.i18n import t
@@ -449,34 +450,58 @@ class GatewaySessionCommandsMixin:
             self._dispatch_queued_turn_after_peer_turn(session_key)
 
     def _rotation_summaries(self) -> dict:
-        """Per session key: the session id and the task writing its state summary for a successor."""
+        """Per session key: the session id, the task writing its state summary for a successor, and when
+        that task started (monotonic)."""
         held = getattr(self, "_session_rotation_summaries", None)
         if held is None:
             held = self._session_rotation_summaries = {}
         return held
 
     async def _prepare_rotation(self, session_key: str, source: SessionSource, session_id: str) -> bool:
-        """Have the state summary written once the session nears its threshold (one attempt per session).
-        True when the session is due, its summary settled."""
-        from gateway.session_rotation import PREPARE_RATIO, rotation_due, write_state_summary
-        # Off the loop: the compaction count reads the whole transcript.
-        if await asyncio.to_thread(rotation_due, self, session_key, PREPARE_RATIO) is None:
+        """Have the state summary written once the session nears its threshold, again when that failed,
+        and again when the session is due and the summary is no longer current (one start per
+        ``SUMMARY_RETRY_SECONDS``). True when the session is due and its summary current."""
+        from gateway import session_rotation as rotation
+        # Off the loop: the compaction count and the lines said since read the whole transcript.
+        if await asyncio.to_thread(rotation.rotation_due, self, session_key, rotation.PREPARE_RATIO) is None:
             return False
+        db = self.session_store._persistence_for_key(session_key)
+        if db is None:
+            return False  # nothing to hand over from
+
+        async def ready(task) -> bool:
+            """The summary exists and, once the session is due, the handoff quotes all that was said after it."""
+            summary = None if task.cancelled() else task.result()
+            return summary is not None and (
+                await asyncio.to_thread(rotation.rotation_due, self, session_key) is None
+                or await asyncio.to_thread(rotation.summary_is_current, db, session_id, summary))
+
         held = self._rotation_summaries()
         prepared = held.get(session_key)
+        other = prepared is not None and prepared[0] != session_id
+        again = (prepared is not None and not other and prepared[1].done()
+                 and time.monotonic() - prepared[2] >= rotation.SUMMARY_RETRY_SECONDS
+                 and not await ready(prepared[1]))
+        # Another idle check may have started a write, or rotated the session, during the reads above.
+        if held.get(session_key) is prepared and (prepared is None or other or again):
+            if other:
+                prepared[1].cancel()
+            held[session_key] = (session_id, asyncio.ensure_future(
+                rotation.write_state_summary(self, db, source, session_key, session_id)), time.monotonic())
+        prepared = held.get(session_key)
         if prepared is None or prepared[0] != session_id:
-            db = self.session_store._persistence_for_key(session_key)
-            if db is not None:
-                if prepared is not None:
-                    prepared[1].cancel()
-                prepared = held[session_key] = (session_id, asyncio.ensure_future(
-                    write_state_summary(self, db, source, session_key, session_id)))
-        if prepared is not None:
-            await asyncio.wait([prepared[1]])
-        return await asyncio.to_thread(rotation_due, self, session_key) is not None
+            return False
+        await asyncio.wait([prepared[1]])
+        if await asyncio.to_thread(rotation.rotation_due, self, session_key) is None:
+            return False
+        if await ready(prepared[1]):
+            return True
+        logger.warning("Session %s is due for rotation but has no current state summary: kept", session_id)
+        return False
 
     async def _rotate_marked_session(self, session_key: str, source: SessionSource) -> bool:
-        """The rotation itself, in the session's profile scope (its config, state.db and secrets)."""
+        """The rotation itself, in the session's profile scope (its config, state.db and secrets). Without
+        a handoff the session is not reset."""
         from gateway.session_rotation import add_summary, build_handoff, rotation_due
         due = await asyncio.to_thread(rotation_due, self, session_key)
         entry = getattr(self.session_store, "_entries", {}).get(session_key)
@@ -488,18 +513,21 @@ class GatewaySessionCommandsMixin:
                     session_key, old_sid, *due)
         # The store handle the session's rows live in (under multiplexing, its own profile's state.db).
         db = self.session_store._persistence_for_key(session_key)
-        summary_sid, writing = self._rotation_summaries().pop(session_key, (None, None))
-        handoff = None
-        if db is not None:
-            try:
-                handoff = await asyncio.to_thread(build_handoff, db, old_sid, *due)
-                if summary_sid == old_sid and writing.done() and not writing.cancelled() and writing.result():
-                    handoff = await asyncio.to_thread(add_summary, handoff, db, old_sid, writing.result())
-            except Exception:
-                logger.warning("Session rotation handoff for %s could not be read", old_sid, exc_info=True)
+        held = self._rotation_summaries()
+        prepared = held.get(session_key)
+        try:
+            handoff = await asyncio.to_thread(build_handoff, db, old_sid, *due)
+            writing = prepared[1] if prepared is not None and prepared[0] == old_sid else None
+            if writing is not None and writing.done() and not writing.cancelled() and writing.result():
+                handoff = await asyncio.to_thread(add_summary, handoff, db, old_sid, writing.result())
+        except Exception:
+            logger.warning("Session rotation handoff for %s could not be read: not rotated", old_sid, exc_info=True)
+            return False
         await self._reset_session_for_event(event)
         new_entry = getattr(self.session_store, "_entries", {}).get(session_key)
-        if handoff is not None and new_entry is not None and new_entry.session_id != old_sid:
+        if new_entry is not None and new_entry.session_id != old_sid:
+            if held.get(session_key) is prepared:  # kept until the reset happened, so a retry reuses it
+                held.pop(session_key, None)
             await self.async_session_store.append_to_transcript(new_entry.session_id, handoff)
         await self._refresh_mcp_after_rotation(event)
         logger.info("Session %s rotated: %s -> %s", session_key, old_sid,

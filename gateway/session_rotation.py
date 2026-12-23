@@ -12,7 +12,10 @@ a long-lived session has accumulated.
 The summary model takes about a minute, so the state summary is written while the session keeps
 answering (:class:`StateSummary`): it starts at :data:`PREPARE_RATIO` of the threshold, and a rotation
 that finds none yet waits for it before the session is held. What was said after it was read is quoted
-beside it.
+beside it. A session due at the threshold rotates only with a current summary (:func:`summary_is_current`):
+a stale or failed one is written again while the session keeps answering, at most once per
+:data:`SUMMARY_RETRY_SECONDS`, and the session stays until one exists. A session with nothing to
+summarize rotates with an empty one.
 
 The new session opens with one system notice (:data:`HANDOFF_DISPLAY_KIND`) naming the previous
 session, summarizing its state and listing the last principal requests it never answered. An owner
@@ -63,6 +66,8 @@ _MAX_COMPACTIONS = 3
 # The summary is started once the last prompt reached this share of the rotation threshold.
 PREPARE_RATIO = 0.9
 _SINCE_LINES = 20
+# Each summary call sends the whole session: one session starts one at most this often.
+SUMMARY_RETRY_SECONDS = 600.0
 _SUMMARY_PROMPT = (
     "Write a compact historical handoff for the next session, targeting at most 3000 tokens. "
     "Preserve active projects and their current state (including open PRs and runs with their IDs), "
@@ -247,14 +252,15 @@ async def write_state_summary(
     runner: Any, db: Any, source: Any, session_key: str, session_id: str,
 ) -> Optional[StateSummary]:
     """Summarize the session for its successor. Reads the store and calls the compression model; the
-    session is not held meanwhile. None when there is nothing to hand over. Never raises."""
+    session is not held meanwhile. An empty text when there is nothing to summarize; None when the call
+    failed and no compaction summary is left. Never raises."""
     rows: list[dict] = []
     try:
         rows = await asyncio.to_thread(
             lambda: [stored.as_wire_row() for stored in db.messages.read_transcript(session_id)])
         messages = await asyncio.to_thread(_summary_messages, rows)
         if not messages:
-            return None
+            return StateSummary("", frozenset(), rows[-1]["id"] if rows else 0)
         async with asyncio.timeout(_SUMMARY_TIMEOUT):
             model, runtime = await asyncio.to_thread(
                 runner._resolve_session_agent_runtime, source=source, session_key=session_key, record_notice=False,
@@ -275,8 +281,8 @@ async def write_state_summary(
     return _latest_compaction_summary(rows)
 
 
-def add_summary(handoff: dict, db: Any, old_session_id: str, summary: StateSummary) -> dict:
-    """Add the state summary, and the requests and final answers recorded after it was read."""
+def _said_since(db: Any, old_session_id: str, summary: StateSummary) -> list[tuple[str, dict]]:
+    """The requests and final answers recorded after the summary read its last row, oldest first, uncut."""
     nudges = set(nudge_texts().values())
     rows = [row.as_wire_row() for row in db.messages.read_transcript(
         old_session_id, TranscriptRead(after_id=MessageId(summary.last_id)))]
@@ -291,11 +297,23 @@ def add_summary(handoff: dict, db: Any, old_session_id: str, summary: StateSumma
             line = "you: " + (answer if len(answer) <= _ITEM_CHARS else answer[:_ITEM_CHARS] + "…")
         if line is not None:
             since.append((line, row))
-    since = since[-_SINCE_LINES:]
-    parts = ["Previous session state (historical context only):", _quoted(summary.text)]
+    return since
+
+
+def summary_is_current(db: Any, old_session_id: str, summary: StateSummary) -> bool:
+    """True when the handoff would quote everything said after the summary."""
+    return len(_said_since(db, old_session_id, summary)) <= _SINCE_LINES
+
+
+def add_summary(handoff: dict, db: Any, old_session_id: str, summary: StateSummary) -> dict:
+    """Add the state summary (when it has text), and the requests and final answers recorded after it was read."""
+    since = _said_since(db, old_session_id, summary)[-_SINCE_LINES:]
+    parts = ["Previous session state (historical context only):", _quoted(summary.text)] if summary.text else []
     if since:
         parts += ["Said after that state was written, oldest first:",
                   _quoted(redact_derived_text("\n".join(f"- {line}" for line, _row in since)))]
+    if not parts:
+        return handoff
     handoff["content"] = handoff["content"].removesuffix("]") + "\n\n" + "\n".join(parts) + "\n]"
     # The handoff keeps the data_use of what it quotes, as a compaction summary does.
     stamp_data_use(handoff, sorted(summary.requires | _row_data_use([row for _line, row in since])))

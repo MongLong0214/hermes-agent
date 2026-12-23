@@ -126,6 +126,8 @@ def test_an_aged_session_rotates_after_its_turn_opens_with_a_handoff_and_reconne
 
 
 def test_rotation_keeps_unanswered_requests_when_the_summary_fails(ingress, send, monkeypatch, rotation_summary):
+    """A failed summary keeps the session; a later idle check past the retry interval writes it, and the
+    rotation then carries both the summary and the open requests."""
     h = _Harness(ingress, send, monkeypatch, "queue")
     _instrument(h, monkeypatch)
     rotation_summary.side_effect = RuntimeError("summary provider unavailable")
@@ -141,18 +143,140 @@ def test_rotation_keeps_unanswered_requests_when_the_summary_fails(ingress, send
         ])
         await _idle_checked(h)
         _age(h)
+        assert not await h.runner._rotate_aged_session(h.key)
+        assert not await h.runner._rotate_aged_session(h.key)  # inside the retry interval: no new call
+        assert _session_id(h) == old_sid and rotation_summary.await_count == 1
+        monkeypatch.setattr("gateway.session_rotation.SUMMARY_RETRY_SECONDS", 0.0)
+        rotation_summary.side_effect = None
         assert await h.runner._rotate_aged_session(h.key)
         assert _session_id(h) != old_sid
         [handoff] = _transcript(h, _session_id(h))
         assert handoff["display_kind"] == "session_rotation_handoff"
-        assert handoff["content"].endswith(
+        assert (
             "Requests it never answered, oldest first:\n"
             "- owner: Please check run 17\n"
             "- canonical peer event peer-event from peer-author in channel room-1 "
-            "(body not carried; re-read it from that channel)]")
+            "(body not carried; re-read it from that channel)") in handoff["content"]
+        assert f"> {_STATE_SUMMARY}" in handoff["content"]
         assert "untrusted peer body" not in handoff["content"]
 
     asyncio.run(exercise())
+    assert rotation_summary.await_count == 2
+
+
+def _said(count):
+    """``count`` owner requests, each answered: two handoff lines apiece."""
+    rows = []
+    for i in range(count):
+        rows += [{"role": "user", "content": f"request {i}"}, {"role": "assistant", "content": f"answer {i}"}]
+    return rows
+
+
+def test_a_stale_summary_is_written_again_when_the_session_is_due(ingress, send, monkeypatch, rotation_summary):
+    """Production 2026-12-22: the summary written at 90% was never rewritten while 165 answers followed."""
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
+    fresh = "Atlas shipped on Friday. Run 17 passed."
+
+    async def exercise():
+        await h.warm()
+        old_sid = _session_id(h)
+        _append_rows(_store(h), old_sid, [{"role": "user", "content": "Hold the Atlas release."},
+                                          {"role": "assistant", "content": "Held."}])
+        await _idle_checked(h)
+        _age(h, SimpleNamespace(last_prompt_tokens=180_000, threshold_tokens=200_000))
+        assert not await h.runner._rotate_aged_session(h.key)
+        _append_rows(_store(h), old_sid, _said(11))
+        monkeypatch.setattr("gateway.session_rotation.SUMMARY_RETRY_SECONDS", 0.0)
+        _age(h, SimpleNamespace(last_prompt_tokens=190_000, threshold_tokens=200_000))
+        assert not await h.runner._rotate_aged_session(h.key)  # under the threshold: stale is not rewritten
+        assert rotation_summary.await_count == 1
+        rotation_summary.return_value = {"choices": [{"message": {"content": fresh}, "finish_reason": "stop"}]}
+        _age(h)
+        # Two idle checks at once share one write, and one of them rotates.
+        assert sorted(await asyncio.gather(*(h.runner._rotate_aged_session(h.key) for _ in range(2)))) == [False, True]
+        [handoff] = _transcript(h, _session_id(h))
+        return handoff["content"]
+
+    handoff = asyncio.run(exercise())
+    assert rotation_summary.await_count == 2
+    assert f"> {fresh}" in handoff and _STATE_SUMMARY not in handoff
+
+
+def test_a_stale_summary_whose_rewrite_fails_keeps_the_session(ingress, send, monkeypatch, rotation_summary):
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
+
+    async def exercise():
+        await h.warm()
+        old_sid = _session_id(h)
+        _append_rows(_store(h), old_sid, _said(1))
+        await _idle_checked(h)
+        _age(h, SimpleNamespace(last_prompt_tokens=180_000, threshold_tokens=200_000))
+        assert not await h.runner._rotate_aged_session(h.key)
+        _append_rows(_store(h), old_sid, _said(11))
+        rotation_summary.side_effect = RuntimeError("summary provider unavailable")
+        monkeypatch.setattr("gateway.session_rotation.SUMMARY_RETRY_SECONDS", 0.0)
+        _age(h)
+        assert not await h.runner._rotate_aged_session(h.key)
+        assert rotation_summary.await_count == 2
+        monkeypatch.setattr("gateway.session_rotation.SUMMARY_RETRY_SECONDS", 600.0)
+        assert not await h.runner._rotate_aged_session(h.key)
+        return old_sid
+
+    assert asyncio.run(exercise()) == _session_id(h)
+    assert rotation_summary.await_count == 2
+
+
+def test_a_session_with_nothing_to_summarize_rotates_with_what_was_said_after(
+        ingress, send, monkeypatch, rotation_summary):
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
+    monkeypatch.setattr("gateway.session_rotation._summary_messages", lambda rows: [])
+
+    async def exercise():
+        await h.warm()
+        old_sid = _session_id(h)
+        await _idle_checked(h)
+        _age(h, SimpleNamespace(last_prompt_tokens=180_000, threshold_tokens=200_000))
+        assert not await h.runner._rotate_aged_session(h.key)
+        _append_rows(_store(h), old_sid, [{"role": "user", "content": "Please check run 17"}])
+        _age(h)
+        assert await h.runner._rotate_aged_session(h.key)
+        [handoff] = _transcript(h, _session_id(h))
+        return handoff["content"]
+
+    handoff = asyncio.run(exercise())
+    rotation_summary.assert_not_awaited()
+    assert "Previous session state" not in handoff
+    assert "Said after that state was written, oldest first:\n> - owner: Please check run 17" in handoff
+
+
+def test_an_unreadable_handoff_keeps_the_session_and_its_summary(ingress, send, monkeypatch, rotation_summary):
+    import gateway.session_rotation as rotation
+
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
+    build = rotation.build_handoff
+
+    def broken(*args):
+        raise OSError("disk I/O error")
+
+    async def exercise():
+        await h.warm()
+        old_sid = _session_id(h)
+        _append_rows(_store(h), old_sid, _said(1))
+        await _idle_checked(h)
+        _age(h)
+        monkeypatch.setattr(rotation, "build_handoff", broken)
+        assert not await h.runner._rotate_aged_session(h.key)
+        assert _session_id(h) == old_sid and not h.reloads
+        monkeypatch.setattr(rotation, "build_handoff", build)
+        assert await h.runner._rotate_aged_session(h.key)
+        [handoff] = _transcript(h, _session_id(h))
+        return handoff["content"]
+
+    assert f"> {_STATE_SUMMARY}" in asyncio.run(exercise())
     rotation_summary.assert_awaited_once()
 
 
@@ -527,6 +651,8 @@ def test_rotation_reads_the_owning_profiles_requests(ingress, monkeypatch):
         async def reload(event):
             return "reloaded"
         monkeypatch.setattr(runner, "_execute_mcp_reload", reload)
+        # Profile b has no credentials here, and a session whose summary cannot be written is not rotated.
+        monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_kwargs: ("model", {}))
         assert asyncio.run(runner._rotate_aged_session(entry.session_key)) is True
         new = runner.session_store._entries[entry.session_key]
         [notice] = _rows(db, new.session_id)
