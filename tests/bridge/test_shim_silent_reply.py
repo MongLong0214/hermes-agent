@@ -310,6 +310,24 @@ def test_a_silent_answer_to_an_acp_notification_is_recorded_and_not_posted(shim)
     assert shim.recovery_delivery_state(EVENT) == "answered"
 
 
+ROOM = "0897b1a9-05bd-4d7a-866b-8a8b1ee27fca"
+
+
+@pytest.mark.parametrize("line", [
+    f"[jobbalancer] CTO question, escalation 871186. Answer with escalation_resolve, or in the project's room {ROOM}. "
+    "A reply here reaches the repo-factory CTO, not this one.",
+    "[jobbalancer] CTO question, escalation 871186. Answer with escalation_resolve.",
+    f"[Logic Pro MCP] READY_FOR_CEO_REVIEW. Project room {ROOM}.",
+    "[X-brain] RUN_STALLED.",
+])
+def test_the_project_line_before_an_envelope_keeps_it_a_notification(shim, line):
+    """Production 2026-12-24 10:36: ACP began to put this line first, and the CEO's [SILENT] was posted."""
+    shim.answer = SILENT
+    drive(shim, report(acp_envelope().replace("@ceo ", f"@ceo {line}\n"), author=OWNER_KEY))
+    assert shim.posts() == []
+    assert shim.journal()["state"] == "silent" and shim.journal()["principal"] == "acp_notification"
+
+
 def test_an_ordinary_answer_to_an_acp_notification_is_still_posted(shim):
     shim.answer = "구독이 끊긴 원인을 확인하겠습니다."
     drive(shim, report(acp_envelope(), author=OWNER_KEY))
@@ -323,8 +341,11 @@ def test_an_ordinary_answer_to_an_acp_notification_is_still_posted(shim):
     acp_envelope(role="PRIMARY_CTO:x"),
     acp_envelope() + "\n이거 왜 그래?",  # the owner quoting a notification
     "이거 봐\n" + acp_envelope(),
+    acp_envelope().replace("@ceo ", "@ceo [jobbalancer] 이거 왜 이래?\n"),
+    acp_envelope().replace("@ceo ", "@ceo [x] RUN_STALLED. 확인해\n"),
     acp_envelope().replace("</acp-envelope>", ""),
-], ids=["wrong-digest", "other-kind", "other-role", "owner-text-after", "owner-text-before", "cut-short"])
+], ids=["wrong-digest", "other-kind", "other-role", "owner-text-after", "owner-text-before", "owner-line-like-ours",
+        "owner-text-in-our-line", "cut-short"])
 def test_only_a_whole_verified_notification_from_the_daemon_key_is_silenced(shim, content):
     shim.answer = SILENT
     drive(shim, report(content, author=OWNER_KEY))

@@ -841,9 +841,13 @@ def silence_allowed(snapshot, author, channel, body):
     return bool(room) and author == room["peer"]["pubkey"]
 
 
-# The ACP daemon's envelope around a CEO_NOTIFICATION, as src/buzz/buzz-adapter.ts ``render`` writes it.
+# The ACP daemon's envelope around a CEO_NOTIFICATION, as src/buzz/buzz-adapter.ts ``render`` writes it, with the one
+# line its ``#noticeLine`` puts before the envelope of a project's notice (2026-12-23), in its two exact forms only.
+_ACP_NOTICE_LINE = (
+    r"\[[^\]\n]+\] (?:CTO question, escalation \d+\. Answer with escalation_resolve(?:, or in the project's room [0-9a-f-]{36})?\."
+    r"(?: A reply here reaches the [^\n]+ CTO, not this one\.)?|[A-Z_]+\.(?: Project room [0-9a-f-]{36}\.)?)\n")
 _ACP_NOTIFICATION = re.compile(
-    r'\s*(?:@\S+\s+)?<acp-envelope roleKey="CEO" bindingGeneration="\d+" targetSessionId="[^"\s]*" runId="[^"\s]*" '
+    r'\s*(?:@\S+\s+)?(?:' + _ACP_NOTICE_LINE + r')?<acp-envelope roleKey="CEO" bindingGeneration="\d+" targetSessionId="[^"\s]*" runId="[^"\s]*" '
     r'messageId="msg_[0-9a-f]+" payloadDigest="sha256:([0-9a-f]{64})" expiresAt="[^"\s]*">\n'
     r'CEO_NOTIFICATION\n(\{.*\})\n</acp-envelope>\s*', re.DOTALL)
 
