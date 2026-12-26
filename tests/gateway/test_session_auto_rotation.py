@@ -876,3 +876,81 @@ def test_a_session_compacted_three_times_rotates_even_under_the_token_threshold(
         assert _session_id(h) != sid
 
     asyncio.run(exercise())
+
+
+# Production 2026-12-26: server-side compaction kept every reported prompt under 200K while the stored session
+# reached 696,348 tokens, all resent once the provider invalidated its encrypted reasoning.
+_LOW_PROMPT = SimpleNamespace(last_prompt_tokens=1_000, threshold_tokens=200_000)
+_LONG_ANSWER = {"role": "assistant", "content": "Atlas build log line.\n" * 4_000}  # about 22K tokens
+
+
+def test_a_session_whose_whole_transcript_outgrew_the_limit_rotates_under_the_token_threshold(
+    ingress, send, monkeypatch,
+):
+    from gateway.session_rotation import rotation_due
+    monkeypatch.setattr("gateway.session_rotation._MAX_TRANSCRIPT_TOKENS", 20_000)
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
+
+    async def exercise():
+        await h.warm()
+        await _idle_checked(h)
+        sid = _session_id(h)
+        _age(h, _LOW_PROMPT)
+        # Encrypted reasoning a resend goes without is not counted (here about 50K tokens of ciphertext).
+        _append_rows(_store(h), sid, [{"role": "assistant", "content": "Checked.", "codex_reasoning_items": [
+            {"type": "reasoning", "encrypted_content": "g" * 200_000}]}])
+        assert rotation_due(h.runner, h.key) is None
+        _append_rows(_store(h), sid, [_LONG_ANSWER])
+        size, limit = rotation_due(h.runner, h.key)
+        assert size >= limit == 20_000
+        assert await h.runner._rotate_aged_session(h.key)
+        assert _session_id(h) != sid
+
+    asyncio.run(exercise())
+
+
+def test_a_session_whose_transcript_is_under_the_limit_is_never_rotated(ingress, send, monkeypatch, rotation_summary):
+    from gateway.session_rotation import PREPARE_RATIO, rotation_due
+    monkeypatch.setattr("gateway.session_rotation._MAX_TRANSCRIPT_TOKENS", 30_000)
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
+
+    async def exercise():
+        await h.warm()
+        await _idle_checked(h)
+        sid = _session_id(h)
+        _age(h, _LOW_PROMPT)
+        _append_rows(_store(h), sid, [_LONG_ANSWER])
+        assert rotation_due(h.runner, h.key, PREPARE_RATIO) is None
+        assert not await h.runner._rotate_aged_session(h.key)
+        assert _session_id(h) == sid
+
+    asyncio.run(exercise())
+    rotation_summary.assert_not_awaited()
+
+
+def test_the_summary_is_ready_before_the_transcript_limit(ingress, send, monkeypatch, rotation_summary):
+    """It is written from 90% of the limit on, once, and the rotation at the limit uses it."""
+    from gateway.session_rotation import PREPARE_RATIO, rotation_due
+    monkeypatch.setattr("gateway.session_rotation._MAX_TRANSCRIPT_TOKENS", 24_000)
+    h = _Harness(ingress, send, monkeypatch, "queue")
+    _instrument(h, monkeypatch)
+
+    async def exercise():
+        await h.warm()
+        await _idle_checked(h)
+        old_sid = _session_id(h)
+        _age(h, _LOW_PROMPT)
+        _append_rows(_store(h), old_sid, [_LONG_ANSWER])
+        assert rotation_due(h.runner, h.key) is None
+        assert rotation_due(h.runner, h.key, PREPARE_RATIO) is not None
+        assert not await h.runner._rotate_aged_session(h.key)
+        rotation_summary.assert_awaited_once()
+        monkeypatch.setattr("gateway.session_rotation._MAX_TRANSCRIPT_TOKENS", 20_000)
+        assert await h.runner._rotate_aged_session(h.key)
+        [handoff] = _transcript(h, _session_id(h))
+        return handoff["content"]
+
+    assert f"> {_STATE_SUMMARY}" in asyncio.run(exercise())
+    rotation_summary.assert_awaited_once()

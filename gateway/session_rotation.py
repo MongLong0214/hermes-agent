@@ -35,6 +35,7 @@ from agent.canonical_peer import PEER_DISPLAY_KIND, PEER_METADATA_KEY
 from agent.context_compressor import ContextCompressor, _is_refusal_response, _response_finish_reason
 from agent.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
 from agent.message_metadata import DATA_USE, data_use_requirement, stamp_data_use
+from agent.model_metadata import estimate_messages_tokens_rough
 from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 from agent.recovery_nudge import nudge_texts
 from agent.redact import redact_derived_text
@@ -63,6 +64,9 @@ _SUMMARY_TIMEOUT = 900.0
 # A longer summary keeps its beginning: goals, constraints and current state come first.
 _SUMMARY_CHARS = 40_000
 _MAX_COMPACTIONS = 3
+# Production 2026-12-26: under server-side compaction the reported prompt stayed under 200K while the stored
+# session grew ~230K tokens a day; the provider invalidated its encrypted reasoning and all 696,348 were resent.
+_MAX_TRANSCRIPT_TOKENS = 600_000
 # The summary is started once the last prompt reached this share of the rotation threshold.
 PREPARE_RATIO = 0.9
 _SINCE_LINES = 20
@@ -116,13 +120,18 @@ def rotation_due(runner: Any, session_key: str, ratio: float = 1.0) -> Optional[
     # through 11 compactions). Counted from the transcript, which survives agent rebuilds.
     try:
         db = runner.session_store._persistence_for_key(session_key)
-        compactions = sum(
-            1 for stored in db.messages.read_transcript(entry.session_id)
-            if is_compaction_summary_message(stored.as_wire_row()))
+        rows = [stored.as_wire_row() for stored in db.messages.read_transcript(entry.session_id)]
+        compactions = sum(1 for row in rows if is_compaction_summary_message(row))
     except Exception:
         return None
     if compactions >= _MAX_COMPACTIONS:
         return max(tokens, 1), max(threshold, 1)
+    # The whole session is what a resend carries. Encrypted reasoning is left out: the wire row keeps it as
+    # stored text, priced by its ciphertext bytes (213K of 1.02M on 2026-12-26), and the resend went without it.
+    size = estimate_messages_tokens_rough(
+        [{key: value for key, value in row.items() if key != "codex_reasoning_items"} for row in rows])
+    if size >= _MAX_TRANSCRIPT_TOKENS * ratio:
+        return size, _MAX_TRANSCRIPT_TOKENS
     return None
 
 
