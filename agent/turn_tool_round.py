@@ -15,8 +15,9 @@ from typing import Any, Dict, Optional, Tuple
 
 from agent.message_metadata import append_message
 from session_rules.turns import coalesce_tool_call_id
-from agent.turn_preflight import compress_after_tool_results
+from agent.compaction.turn.preflight_flow import compress_after_tool_results
 from agent.turn_tool_validation import repair_turn_tool_ids, validate_tool_calls
+from agent.turn_surface_tools import request_tool_names
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -69,12 +70,11 @@ def _peer_refused_or_normalized(agent, assistant_message, emitted_names: list) -
     return False
 
 
-def _fill_missing_call_ids(agent: Any, tool_calls: Any) -> None:
-    """Give an id-less call its fallback id on the executable call itself, before the uniqueness pass:
-    staging and dispatch must share one pairing key, or the dispatch recorder skips the call."""
-    for index, tc in enumerate(tool_calls):
-        if not coalesce_tool_call_id(tc):
-            tc.id = agent._deterministic_call_id(tc.function.name, tc.function.arguments, index)
+def _maybe_prepare_tool_batch(agent: Any, messages: Any, turn_compaction_guard: Any) -> None:
+    """Start prepare-ahead unless this turn's convergence guard has paused elective compaction."""
+    if not turn_compaction_guard.paused:
+        from agent.compaction.prepared_compaction import maybe_prepare
+        maybe_prepare(agent, messages, origin="tool-batch")
 
 
 def run_tool_round(
@@ -82,7 +82,8 @@ def run_tool_round(
     conversation_history: Any, api_call_count: Any, effective_task_id: Any, user_message: Any,
     system_message: Any, active_system_prompt: Any, compression_attempts: Any,
     max_compression_attempts: Any, final_response: Any, failed: Any, _turn_exit_reason: Any,
-    truncated_tool_call_retries: Any, current_turn_user_idx: Any,
+    truncated_tool_call_retries: Any, current_turn_user_idx: Any, turn_compaction_guard: Any,
+    _plugin_user_context: Any = "", _ext_prefetch_cache: Any = "",
 ) -> ToolRoundVerdict:
     """Execute one tool round in the exact original order. Persist-before-execute is a
     durability invariant: resume must see the executed block if a destructive tool restarts
@@ -124,13 +125,12 @@ def run_tool_round(
     peer_refused = _peer_refused_or_normalized(agent, assistant_message, emitted_names)
     # Filtering can turn a mixed batch into an all-provider one; re-check the final batch
     # before it is staged (idempotent for already-normalized ids).
-    _fill_missing_call_ids(agent, assistant_message.tool_calls)
     repair_turn_tool_ids(agent, assistant_message, messages)
 
     # Mixed batch: the assistant message keeps EVERY emitted call (each tool_call needs a
     # matching result) while only valid ones dispatch.
     from agent.transports.video_read import VIDEO_READ_TOOL
-    _valid_names = {*agent.valid_tool_names, VIDEO_READ_TOOL}  # same set turn_tool_validation accepted
+    _valid_names = {*request_tool_names(agent, agent.valid_tool_names), VIDEO_READ_TOOL}  # same set turn_tool_validation accepted
     _invalid_batch_calls = [
         tc for tc in assistant_message.tool_calls if tc.function.name not in _valid_names
     ] if _tvv.mixed_invalid_batch and not peer_refused else []
@@ -148,7 +148,7 @@ def run_tool_round(
                 "name": tc.function.name,
                 "tool_call_id": coalesce_tool_call_id(tc),
                 "content": _invalid_tool_name_error_content(
-                    tc.function.name, agent.valid_tool_names
+                    tc.function.name, request_tool_names(agent, agent.valid_tool_names)
                 ),
             })
         assistant_message.tool_calls = [
@@ -187,6 +187,8 @@ def run_tool_round(
     # projection: emit interim commentary after the DB append.
     if not duplicate_previous_interim:
         agent._emit_interim_assistant_message(assistant_msg)
+    from agent.title_generator import note_title_progress
+    note_title_progress(agent, messages, assistant_msg)
 
     # Flush open streaming boxes before tools so early content doesn't wrap tool feed
     # lines. Display callback only — TTS (_stream_callback) must NOT receive None (EOS).
@@ -196,9 +198,11 @@ def run_tool_round(
 
     # compression.prepare_ahead (default on): when this response put the session near the trigger,
     # write the next compaction summary while the tools run. No-op otherwise; never raises.
-    from agent.prepared_compaction import maybe_prepare
-    maybe_prepare(agent, messages, origin="tool-batch")
+    # Skip once this turn's convergence guard has paused elective compaction so we don't burn an
+    # unused background summary pass.
+    _maybe_prepare_tool_batch(agent, messages, turn_compaction_guard)
 
+    _first_result = len(messages)
     if peer_refused:
         # Nothing dispatches, so nothing is recorded as attempted: one refusal result per staged call.
         append_peer_refusals(agent, assistant_message.tool_calls, messages)
@@ -206,6 +210,8 @@ def run_tool_round(
         from agent.tool_attempts import record_tool_attempts
         with record_tool_attempts(agent, assistant_msg):
             agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
+    # The in-turn compaction guard's progress test reads what this round returned (#163542).
+    turn_compaction_guard.observe_tool_rows(messages[_first_result:])
     from hermes_cli.observability.shared_metrics_harness import finish_tool_round
 
     finish_tool_round(agent)
@@ -254,7 +260,8 @@ def run_tool_round(
         compression_attempts=compression_attempts,
         max_compression_attempts=max_compression_attempts, effective_task_id=effective_task_id,
         final_response=final_response, turn_exit_reason=_turn_exit_reason,
-        current_turn_user_idx=current_turn_user_idx,
+        current_turn_user_idx=current_turn_user_idx, turn_compaction_guard=turn_compaction_guard,
+        plugin_user_context=_plugin_user_context, ext_prefetch_cache=_ext_prefetch_cache,
     )
     messages = _ptc.messages
     active_system_prompt = _ptc.active_system_prompt
@@ -480,10 +487,13 @@ def _peer_final_args(agent, ref) -> tuple:
     middleware, ``pre_tool_call`` hooks and guardrail check its dispatch would run."""
     from agent.inline_tool_executors import tool_hook_ids
     from agent.tool_executor import _pre_tool_block, _ToolCallRef
-    from hermes_cli.middleware import apply_tool_request_middleware
+    from hermes_cli.middleware import SdkMiddlewareError, apply_tool_request_middleware
 
-    request = apply_tool_request_middleware(ref.name, ref.args, skip_relay=True,
-                                            **tool_hook_ids(agent, ref.task_id, ref.call_id))
+    try:
+        request = apply_tool_request_middleware(ref.name, ref.args, skip_relay=True,
+                                                **tool_hook_ids(agent, ref.task_id, ref.call_id))
+    except SdkMiddlewareError as refusal:  # a guard plugin could not inspect the call: it does not run
+        return str(refusal), None
     args = request.payload if isinstance(request.payload, dict) else ref.args
     block, final = _pre_tool_block(agent, _ToolCallRef(ref.name, args, ref.task_id, ref.call_id, ref.trace))
     guardrails = getattr(agent, "_tool_guardrails", None)

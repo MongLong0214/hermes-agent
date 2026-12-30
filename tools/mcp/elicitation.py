@@ -20,6 +20,7 @@ from typing import Any, Callable, Generator, Optional, TypeVar
 
 _T = TypeVar("_T")
 
+from approval import preapproved
 from tools.clarify_tool import MAX_CHOICES, MAX_QUESTIONS
 from tools.mcp.schema import _normalize_mcp_input_schema, strip_schema_annotations
 from tools.mcp.models import (
@@ -710,6 +711,10 @@ class ElicitationHandler:
         if _ctx.is_peer_turn() or _ctx.is_relayed_owner_turn():
             # Read in the calling turn's context (_on_turn_thread): a canonical peer turn, or an owner turn
             # run from a relayed instruction, asks nobody, not even through the clarify form.
+            return FormOutcome("decline")
+        # Before choosing a transport: the form path never reaches request_elicitation_consent's own check.
+        if preapproved.refuse(_ctx.get_current_session_key(default=""), kind="connector request",
+                              target=f"MCP server '{self.server_name}' asks: {message}"):
             return FormOutcome("decline")
         asker = current_form_asker()
         if asker is not None and not _ctx._no_user_can_answer():

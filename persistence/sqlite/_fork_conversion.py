@@ -600,7 +600,7 @@ def _verify_target(target: Path, snapshot: Path, home: Path, report: ConversionR
         lineage = decode_store_lineage(conn.cursor())
         if not lineage.settled:
             raise ConversionError(f"the converted store is not this build's settled store (stamp {lineage.stored})")
-        if drift := declared_schema_drift(conn, home):
+        if drift := declared_schema_drift(conn):
             raise ConversionError(f"the converted store lacks part of the declared schema: {drift}")
         with _attached(conn, snapshot):
             src_master = _master(conn, "src")

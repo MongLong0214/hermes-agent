@@ -20,7 +20,6 @@ from persistence.conversation.sessions import SessionQuery, SessionWindow
 from persistence_assembly import open_persistence, open_store_admin, profile_scope
 from persistence.sqlite._fence import STORED_SCHEMA_VERSION
 from tests.fixtures.storage_holder import (
-    browse_budgets,
     browse_integrity_scan,
     forget_slow_scans,
     omit_session_list_revision,
