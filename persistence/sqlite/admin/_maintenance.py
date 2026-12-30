@@ -69,7 +69,7 @@ def _stage_fts_rebuild(holder: StoreHolder, optimizer: _FtsStorageOptimizer, res
     # filtered view and its backfill claim, so a normal opener cannot restart it mid-fill.
     if holder._trigram_available:
         stored = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-        if stored is not None and logical_schema_version(stored) < 30:
+        if stored is not None and (logical_schema_version(stored) or 0) < 30:
             advance_lineage_stamp(conn.cursor())  # on the fenced lineage, as every stamp of this build
     return "start"
 

@@ -32,11 +32,11 @@ from typing import Any, Optional
 
 from agent import auxiliary_client
 from agent.canonical_peer import PEER_DISPLAY_KIND, PEER_METADATA_KEY
+from agent.compaction._scaffolding import is_user_role_scaffolding
+from agent.compaction.summary_input import TYPED_TURNS_POINTER, typed_summary_messages
 from agent.context_compressor import ContextCompressor, _is_refusal_response, _response_finish_reason
-from agent.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
 from agent.message_metadata import DATA_USE, data_use_requirement, stamp_data_use
 from agent.model_metadata import estimate_messages_tokens_rough
-from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 from agent.recovery_nudge import nudge_texts
 from agent.redact import redact_derived_text
 from gateway.canonical_store import _is_reload_notice
