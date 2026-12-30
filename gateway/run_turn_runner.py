@@ -374,6 +374,7 @@ class ResolvedTurnAgent:
     pending_fallback_notice: Any
     pending_primary_auth: Any
     reasoning_config: Any
+    session_reasoning: Any  # the chat's own level, before a one-turn level or a request option
     turn_route: Any
     before_route: Any = None
     primary_route: Any = None
@@ -1741,6 +1742,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         return ResolvedTurnAgent(agent=agent, reused_cached_agent=reused_cached_agent, model=model,
                                  pending_fallback_notice=pending_fallback_notice,
                                  pending_primary_auth=pending_primary_auth, reasoning_config=reasoning_config,
+                                 session_reasoning=session_reasoning,
                                  turn_route=turn_route, before_route=before, primary_route=primary_route,
                                  build_started=_build_started)
 
@@ -1825,7 +1827,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         persisted_turn = _persisted_turn(agent, agent_history, result, compressions)
         from gateway.session_setting_commands import leave_rejected_persistent
         leave_rejected_persistent(self._runner, ctx.source, ctx.session_key, getattr(agent, "model", ""), result,
-                                  session_reasoning)
+                                  resolved.session_reasoning)
         self._finish_stream_consumer(result, agent_history, stream_consumer)
         if _finite_viewer_turn() and getattr(agent, "_codex_session", None) is not None:
             # The classic `chat -q` process exit bounded the codex app-server child; a finite turn
