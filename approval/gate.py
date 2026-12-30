@@ -1350,6 +1350,8 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str, pattern_
     never a pending prompt for the owner. Every check before this one (hardline floor, bypass, allowlists,
     pattern detection) is unchanged.
     """
+    if (peer_block := _peer_turn_block(pattern_key, description)) is not None:
+        return peer_block  # a caller that asks without its own gate (the schedule card) reaches no person either
     if approval_context.is_relayed_owner_turn():
         return _blocked("BLOCKED: this action " + approval_context.RELAYED_OWNER_REFUSAL,
                         pattern_key=pattern_key, description=description)

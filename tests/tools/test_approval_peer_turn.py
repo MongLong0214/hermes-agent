@@ -289,3 +289,18 @@ def test_mcp_call_provenance_principal_is_peer_on_a_worker_thread():
     worker.start()
     worker.join(10)
     assert seen == ["peer"]
+
+
+def test_a_schedule_card_is_refused_in_a_peer_turn_without_asking_anyone(monkeypatch):
+    """The card asks through ``_human_decision`` directly, and ``--yolo`` does not waive it."""
+    from approval.schedule_card import ask_schedule_card
+
+    asked = []
+    monkeypatch.setattr(approval_module, "_ask_human", lambda *a, **k: asked.append(1) or {"approved": True})
+
+    def card():
+        return ask_schedule_card(display_target="<job>", description="Schedule a job", pattern_key="cron_create",
+                                 kind="schedule", once_only=False, jobs=None)["approved"]
+
+    assert _as("peer", card) is False and asked == []
+    assert _as(None, card) is True and asked == [1]
