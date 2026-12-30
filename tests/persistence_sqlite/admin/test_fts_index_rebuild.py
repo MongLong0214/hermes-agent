@@ -19,6 +19,7 @@ import persistence.sqlite._schema as schema
 import persistence.sqlite.admin._maintenance as maintenance
 from persistence import StoreContention, StoreReplaced
 from persistence.core.errors import PersistenceError
+from persistence.sqlite._fence import FENCE_LINEAGE_BASE
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema import _FTS_TRIGGERS
 from persistence.sqlite._schema_ddl import LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL
@@ -425,7 +426,7 @@ def test_peer_detach_during_v29_upgrade_leaves_trigram_and_version_untouched(tmp
     with pytest.raises(StoreContention):
         SQLiteStoreAdmin(path, read_only=False).rebuild_fts_indexes()
     with connect(path) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone() == (29,)
+        assert conn.execute("SELECT version FROM schema_version").fetchone() == (FENCE_LINEAGE_BASE + 29,)
         assert not conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name GLOB 'messages_fts*'").fetchone()
     assert quick_check(path) == before
 
