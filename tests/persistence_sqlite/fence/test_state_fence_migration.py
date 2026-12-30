@@ -147,9 +147,9 @@ def test_upstream_and_fresh_stores_reach_the_fenced_stamp(tmp_path, monkeypatch,
     gates = []
     real = _schema._run_data_migrations
 
-    def recording(holder, cursor, current_version, fts5_available):
+    def recording(holder, cursor, current_version, fts5_available, **kwargs):
         gates.append(current_version)
-        return real(holder, cursor, current_version, fts5_available)
+        return real(holder, cursor, current_version, fts5_available, **kwargs)
 
     monkeypatch.setattr(_schema, "_run_data_migrations", recording)
     StoreHolder(db_path).close()

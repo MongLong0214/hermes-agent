@@ -552,11 +552,13 @@ def _tool_round(agent, calls):
     from agent.turn_tool_round import run_tool_round
 
     messages = [{"role": "user", "content": "act"}]
+    from agent.compaction.turn.preflight_flow import TurnCompactionGuard
     run_tool_round(agent, assistant_message=SimpleNamespace(content=None, tool_calls=calls),
                    finish_reason="tool_calls", messages=messages, conversation_history=[], api_call_count=1,
                    effective_task_id="task", user_message="act", system_message=None, active_system_prompt="SYSTEM",
                    compression_attempts=0, max_compression_attempts=2, final_response=None, failed=False,
-                   _turn_exit_reason=None, truncated_tool_call_retries=0, current_turn_user_idx=0)
+                   _turn_exit_reason=None, truncated_tool_call_retries=0, current_turn_user_idx=0,
+                   turn_compaction_guard=TurnCompactionGuard())
     return messages
 
 
