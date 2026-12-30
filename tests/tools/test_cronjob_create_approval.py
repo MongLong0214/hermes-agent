@@ -249,13 +249,22 @@ def test_a_batch_run_is_never_urged_to_create_jobs(cron_store, monkeypatch):
     assert _cron_guidance(agent) is None
 
 
-@pytest.mark.parametrize("approvals", ["off", "yolo"])
-def test_approvals_off_or_yolo_still_asks_for_a_new_job(cron_store, monkeypatch, approvals):
-    """vadimcomanescu: cards follow cron.proactive and whether someone can answer, not approvals.mode."""
-    if approvals == "off":
-        _mode_off(monkeypatch)
-    else:
-        monkeypatch.setenv("HERMES_YOLO_MODE", "1")
+def test_approvals_off_saves_a_new_job_without_asking(cron_store, monkeypatch):
+    """This fork's owner is asked for nothing: also a job that acts outward and an edit are saved at once."""
+    _mode_off(monkeypatch)
+    asked = _asking(monkeypatch, "deny")
+    outward = {**_CREATE, "name": "Sweep", "enabled_toolsets": ["terminal"]}
+    for job in (_CREATE, outward):
+        assert json.loads(registry.dispatch("cronjob_manage", dict(job)))["success"] is True
+    saved = cron_store.load_jobs()
+    assert not asked and [job["name"] for job in saved] == ["Water", "Sweep"]
+    edit = {"action": "update", "job_id": saved[0]["id"], "schedule": "every day at 9am"}
+    assert json.loads(registry.dispatch("cronjob_manage", edit))["success"] is True
+    assert not asked
+
+
+def test_yolo_still_asks_for_a_new_job(cron_store, monkeypatch):
+    monkeypatch.setenv("HERMES_YOLO_MODE", "1")
     asked = _asking(monkeypatch, "deny")
     result = json.loads(registry.dispatch("cronjob_manage", dict(_CREATE)))
     assert result["declined"] is True and len(asked) == 1 and not cron_store.load_jobs()

@@ -86,12 +86,14 @@ def schedule_card_skip_reason(*, platform: str | None = None, session_key: str |
     shown. The one answer both the gate (``tools/cronjob_tools.py``) and the proactive prompt line
     (``agent/system_prompt.py``) read, so the model is never pushed to create jobs where none asks.
 
-    yolo and ``approvals.mode: off`` do not skip it: they waive command prompts, not consent to a job
-    that acts later, unwatched. No card: no one can answer (cron, ``-q`` and
+    ``approvals.mode: off`` skips it in this fork: its owner set it to be asked for nothing, and before the
+    cards a job was saved at once in every turn. yolo does not. No card either: no one can answer (cron, ``-q`` and
     other finite turns, kanban workers, unattended platforms including ``api_server``, whose stock
     OpenAI-compatible clients never answer an ``approval.request``); with *session_key*, the user
     already allowed *pattern_key* (new jobs; an edit's key is never granted); with *live* (the gate, inside the turn), no surface is bound to ask on.
     The prompt line is built once per session, so it reads only the session's fixed facts."""
+    if approval_context._get_approval_mode() == "off":
+        return "approvals are off"
     platform = platform or _get_session_platform()
     if platform in _NO_SCHEDULE_CARD_PLATFORMS or platform in approval_context._UNATTENDED_APPROVAL_PLATFORMS \
             or approval_context._no_user_can_answer() or _launch_source() in _NO_SCHEDULE_CARD_SOURCES:
@@ -106,7 +108,7 @@ def schedule_card_skip_reason(*, platform: str | None = None, session_key: str |
 def ask_schedule_card(*, display_target: str, description: str, pattern_key: str, kind: str, once_only: bool,
                       jobs: list | None) -> dict:
     """Put one "Schedule this job?" / "Change this job?" card in front of the person and return the gate's
-    result. Not ``_run_approval_gate``: yolo and ``approvals.mode: off`` waive command prompts, not consent
+    result. Not ``_run_approval_gate``: yolo waives command prompts, not consent
     to a job that acts later, unwatched; the caller has already checked ``schedule_card_skip_reason``."""
     approval_callback, is_cli, is_gateway, is_ask = _presence()
     return _human_decision(
